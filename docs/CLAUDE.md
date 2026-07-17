@@ -29,6 +29,29 @@ documents — it is **not** a context/memory/session store.
   and still emits a payload. Folder batching groups order/reporting/policy —
   never fate. **Do not add a per-source lifecycle hook** (it erodes isolation).
 
+## Working agreement (how to build with me)
+
+I want granular oversight and to understand every line. Follow this on every
+build task:
+
+- **Plan before code.** State what you're about to do and why; wait for my go
+  before writing.
+- **Small, reviewable increments.** One logical piece at a time — never a whole
+  feature in one shot. If an increment would exceed ~a screen of code or touch
+  more than one concern, split it further and check in.
+- **Stop and wait after each increment** for my review before continuing.
+- **Explain as you go.** For each new piece, tell me in plain terms what it does
+  and why, so I can follow every line.
+- **If a step turns out bigger than expected, stop and check in** rather than
+  pressing on.
+- **No unrequested scope, no speculative abstractions.** The architecture states
+  what is deliberately _not_ built (the "recognized, not built" seams, the
+  fixed item pipeline, etc.). Mentions of future seams in the docs are **not**
+  build instructions — do not scaffold them unless I ask.
+- **Build milestone by milestone** (see `docs/architecture.md` milestones), and
+  within a milestone go interface → implementation → test. The milestones are
+  vertical slices sized for exactly this kind of incremental review.
+
 ## Where to read
 
 - Full architecture, interfaces, config, pipeline, milestones →
