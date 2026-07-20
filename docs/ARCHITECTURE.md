@@ -52,9 +52,10 @@ _including seams deliberately left absent_, so the growth path stays on record.
 
 ## 2. Topology: a standalone app pointed at vaults
 
-Silt ships as a **standalone app** (engine + UI) in a **monorepo**, with the
-engine kept as its **own Go module** inside it so it stays independently importable
-for the embed direction (§20). It is **not** a submodule of any KB. (See ADR 0006.)
+Silt ships as a **standalone app** — one Go module — whose engine is, in practice, a
+**server** (Connect API + MCP + a CLI entrypoint). It is **not** a library others
+import, and **not** a submodule of any KB; embedding is via its API (§20). (See ADRs
+0006, 0014.)
 
 The app is **pointed at** vaults; it does not live inside them. A **vault** is a
 silt-agnostic, Obsidian-style knowledge base:
@@ -93,13 +94,14 @@ job queue). A project's external transformer programs, if any, live in the vault
 Content stays on the filesystem under each vault's `raw/`; the DB stores only the
 _index_ to it (§6). (See ADR 0006.)
 
-### The engine API contract
+### The contract is the API
 
-The engine's exported Go API is a **versioned contract**. Keep the exported surface
-(the §4 interfaces) small and stable; because Go interfaces are compile-time
-checked, breaking it is a **build error for consumers**, not a runtime surprise.
-Within the monorepo the engine is its own module (semver + tags), so the embed
-direction (§20) keeps a clean, independently-versioned surface.
+The stable contract is silt's **API** — the protobuf/Connect surface (UI) and the
+MCP surface (agent), §9–§11 / 0010–0011 — not a Go export surface. Internally, the
+§4 seam interfaces keep `core` decoupled from adapters; Go interfaces are
+compile-time checked, so breaking a seam is a build error, not a runtime surprise.
+There is **no** separately versioned engine module (0014); the whole app versions
+together.
 
 ---
 
@@ -152,7 +154,8 @@ storage-agnostic.
 
 ## 4. Core interfaces (the OCP seams)
 
-Go interfaces on the exported surface; concrete impls register by string key.
+Go interfaces (internal seams between `core` and adapters); concrete impls register
+by string key.
 
 ### 4.1 Connector — _knows the source AND how to tell what's new_
 
@@ -722,35 +725,35 @@ worker path last, at the cloud move, sharing the same `serve` process and route 
 
 ---
 
-## 11. Repo layout (monorepo)
+## 11. Repo layout
 
 ```
-silt/                    # monorepo
-├── engine/              # Go MODULE — the reusable LIBRARY only. No server, no CLI.
-│   ├── api/             # EXPORTED: interfaces (Connector, Transformer, ManifestWriter, Store,
-│   │                    #   Existing, Cursor), domain structs, Registry, Engine — the contract
-│   ├── core/            # engine.go (Run), registry.go, pathresolver.go (§6.2), exec.go (§5), manifest.go
-│   ├── store/           # sqlite/ (modernc driver, sqlc queries, migrations); Store impl
-│   ├── providers/       # blobs provider (local-disk default; §6.3)
-│   ├── connectors/      # readai.go (date), jira.go (date), gdoc.go (token), local.go (hash)
-│   ├── transformers/    # docx_to_md.go, pdf_ocr_to_md.go, redact.go (built-ins)
-│   └── manifests/       # markdown_manifest.go (self-describing, 0008)
-├── cmd/silt/            # Go BINARY — CLI + `serve` (Connect API + MCP + webhook mapping + worker);
-│                        #   imports engine. `silt serve` IS the go server. (§9, 0010/0011)
-└── apps/                # ALL frontends (Connect clients; never import engine)
-    ├── web/             # web UI
-    ├── desktop/         # native shell (Tauri) — spawns `silt serve`, loads apps/web (0009)
-    └── extension/       # browser extension: add a Drive/SharePoint doc to a vault's sources
+silt/                        # the silt app — one Go module (0014)
+├── go.mod
+├── cmd/silt/                # thin entrypoint: CLI + `serve` (§9, 0010/0011)
+│   └── main.go              #   parse → engine API → render; no logic
+├── internal/                # all Go packages — `internal/` = not importable externally (0014)
+│   ├── api/                 # seam interfaces (Connector, Transformer, ManifestWriter, Store,
+│   │                        #   Existing, Cursor, blobs, Registry, Engine) + domain structs
+│   ├── core/                # engine.go (Run), registry.go, pathresolver.go (§6.2), exec.go (§5)
+│   ├── store/               # sqlite/ (modernc driver, sqlc queries, migrations); Store impl
+│   ├── blobs/               # blobs provider (local-disk default; §6.3)
+│   ├── connectors/          # readai (date), jira (date), gdoc (token), local (hash)
+│   ├── transformers/        # docx_to_md, pdf_ocr_to_md, redact (built-ins)
+│   ├── manifests/           # markdown_manifest (self-describing, 0008)
+│   └── server/              # Connect API + MCP server + webhook mapping + worker (§9)
+└── apps/                    # frontends — API clients (never import silt's Go)
+    ├── web/                 # web UI (Connect client)
+    ├── desktop/             # native shell (Tauri) — spawns `silt serve`, loads apps/web (0009)
+    └── extension/           # browser extension: add a Drive/SharePoint doc to a vault's sources
 ```
 
-Only `engine/api/` is the contract, and `engine/` is a pure Go **library module** —
-the server and CLI live in `cmd/silt/`, not inside it — so an embedder imports the
-engine and drags along no server (§2, §20). Each package under `engine/` (besides
-`api/` and `core/`) holds implementations of one interface: new connector / manifest
-writer / `Store` impl = new file + `init()`; `core/` never changes. New _external_
-transformer = zero engine change. New adapter (trigger, Connect method, MCP tool) =
-a handler in `cmd/silt/` over the engine API. The `apps/` frontends are Connect
-**clients** — they never import engine internals, only the API contract.
+`internal/api` is the seam contract between `core` and the adapters; `core` never
+changes when you extend. New connector / manifest writer / `Store` impl = new file +
+`init()`. New _external_ transformer = zero code change (§5). New adapter (trigger,
+Connect method, MCP tool) = a handler in `internal/server`, wired from the thin
+`cmd/silt`. The `apps/` frontends are API **clients** — they talk to `serve` over
+Connect/MCP and never import silt's Go (0014).
 
 ---
 
@@ -801,11 +804,11 @@ vault is a git repo — the engine does not colocate with vaults (§2). Guidance
 
 ## 15. Milestones (vertical slices)
 
-- **M0 — Skeleton.** Monorepo (`engine/` library module + `cmd/silt`); `api/`
-  surface; `Registry`; config parse (engine-owned) + **vault registry**; **`Store`
-  (index + cursor + ingestion watermark + history + registry) + SQLite (monotonic
-  `seq`) + migrations**; `PathResolver`; `Engine.Run` shell; `silt init` /
-  `silt list`.
+- **M0 — Skeleton.** One Go module (`cmd/silt` + `internal/…`, 0014); `internal/api`
+  seam interfaces + domain structs; `Registry`; config parse + **vault registry**;
+  **`Store` (registry + config + index + cursor + ingestion watermark + history) +
+  SQLite (monotonic `seq`) + migrations** (0013); `blobs` provider; `PathResolver`;
+  `Engine.Run` shell; `silt init` / `silt list`.
 - **M1 — First vertical slice.** Read.ai connector (date-based `Pull` using
   `existing.Latest()`, one-to-many) → write `raw/` + index → self-describing
   `markdown_manifest` composed on demand → `silt update PROJECT` end to end.
@@ -856,10 +859,10 @@ seams — §8.2 register).
 ## 17. Language: Go
 
 Go, for the plumbing that is most of the system (connectors, index, storage, DB,
-CLI, server). Core seams are interfaces (idiomatic Go OCP); the engine module is a
-**compile-time-enforced** contract; a single static binary (cgo-free via
-`modernc.org/sqlite`) suits both a reused module and the container image; the
-deferred concurrency and the `serve` worker are near-free with goroutines. External
+CLI, server). Core seams are interfaces (idiomatic Go OCP), **compile-time
+enforced**; a single static binary (cgo-free via `modernc.org/sqlite`) suits both
+the CLI and the container image; the deferred concurrency and the `serve` worker are
+near-free with goroutines. External
 transformers live behind a process boundary (§5), language-agnostic. Full rationale:
 ADR 0001.
 
@@ -907,7 +910,10 @@ their Drive, appends synced docs to that user's config, and keeps it fresh — w
 one-time uploads treated as `local` files). The goal for this direction is
 **extension, not major refactor** — so it must be a live consideration at every
 design decision, not something we rediscover after building ourselves into a
-corner. This section is the standing reminder and register.
+corner. This section is the standing reminder and register. Embedding means a host
+**runs or calls silt's API** (Connect / MCP) — or runs silt as a service — **not**
+`import`s its Go (0014); so "pluggable" = the provider seams below + the API, not a
+library surface.
 
 ### Scope boundary (settled)
 

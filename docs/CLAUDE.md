@@ -77,7 +77,7 @@ build task:
   `docs/architecture.md`
 - Why a given decision was made (and why some things were deliberately _not_
   built) → `docs/decisions/` (the topology, raw/transform model, UI/API, and
-  consumption protocol are ADRs 0006–0013)
+  consumption protocol are ADRs 0006–0014)
 
 ## Conventions
 
