@@ -512,7 +512,9 @@ form** of the engine-owned config (0006/0013); its live home is `Store`.
 **Grouped by destination** (§6.2):
 the top level of `raw:` is the `raw/` tree itself, folder-level settings sit once
 on each block, and each source is one tight line carrying only what's unique to
-it. **No `state_strategy`** (detection is the connector's own concern, §4.3) and
+it. Sources may sit directly under `raw:` (landing at `raw/`) as well as inside
+folders — a vault with no subfolders is just root-level sources. **No
+`state_strategy`** (detection is the connector's own concern, §4.3) and
 **no per-source `dest`** (the block you're under is the destination).
 
 ```yaml
