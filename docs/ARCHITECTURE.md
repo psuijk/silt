@@ -736,8 +736,8 @@ silt/                        # the silt app — one Go module (0014)
 │   └── main.go              #   parse → engine API → render; no logic
 ├── internal/                # all Go packages — `internal/` = not importable externally (0014)
 │   ├── api/                 # seam interfaces (Connector, Transformer, ManifestWriter, Store,
-│   │                        #   Existing, Cursor, blobs, Registry, Engine) + domain structs
-│   ├── core/                # engine.go (Run), registry.go, pathresolver.go (§6.2), exec.go (§5)
+│   │                        #   Blobs, Existing, Cursor) + Registry + domain structs
+│   ├── core/                # engine.go (Engine, Run), registry wiring, pathresolver.go (§6.2), exec.go (§5)
 │   ├── store/               # sqlite/ (modernc driver, sqlc queries, migrations); Store impl
 │   ├── blobs/               # blobs provider (local-disk default; §6.3)
 │   ├── connectors/          # readai (date), jira (date), gdoc (token), local (hash)
