@@ -1,33 +1,52 @@
 # CLAUDE.md — silt engine
 
-Silt pulls source material (transcripts, tickets, docs) into an organized `raw/`
-tree, tracks what changed, and emits a manifest `payload.md` that points a
-downstream agent at the new/changed files. Silt organizes and tracks source
-documents — it is **not** a context/memory/session store.
+Silt is an optional automation layer that pulls source material (transcripts,
+tickets, docs) into a **vault's** `raw/` tree, tracks what changed, and hands a
+downstream agent a **self-describing manifest** pointing at the new/changed files.
+The app (CLI + UI) is _pointed at_ vaults; the engine owns its own DB. Silt
+organizes and tracks source documents — it is **not** a context/memory/session
+store.
 
 ## Invariants (do not violate — these are non-local and easy to break)
 
 - **Engine never writes `wiki/`.** Silt organizes `raw/`, indexes it, and emits a
   pointer manifest. Merging into the wiki is the downstream agent's job.
-- **The payload is a manifest of pointers, never inlined content.** It lists
-  files (paths + light provenance). The consumer opens the files itself. Never
-  concatenate file bodies into the payload.
-- **`Store`, `blobs`, and `config` are constructor-injected providers.** Never
-  call `os.ReadFile`/`os.WriteFile` for blobs or config directly, anywhere. All
-  blob writes/reads and config reads go through the injected providers. v1 ships
-  local-disk implementations.
-- **Change-detection lives inside each connector's `Pull`.** There is no
-  `StateStrategy` abstraction. Only change-token connectors persist state (an
-  opaque cursor); date/hash detection is derived from what's already indexed.
-- **A source's destination is the config block it's under.** No per-source
-  `dest` field. Many sources may share a folder; each artifact is owned by one
-  source (`source_key`). No two sources in a folder claim the same path.
-- **Raw is immutable and append-only.** An edited doc writes a new revision;
-  never mutate an existing one.
+- **The payload is a self-describing manifest of pointers, never inlined content.**
+  It lists files (paths + light provenance) and carries its own "how to read me"
+  preamble (0008). The consumer opens the files itself; never concatenate file
+  bodies. It is composed **on demand**, not written per run (0011).
+- **`raw/` is the ingestion input; transform is deterministic ETL into it.** When a
+  source declares a transform it runs **before** the `raw/` write and its output
+  _is_ the `raw/` file — there is no `derived/` layer. **Transform is deterministic
+  and non-interpretive: it never summarizes or interprets.** Interpretation happens
+  once, at ingestion (`raw/` → `wiki/`), never in silt (0007).
+- **Raw is immutable and append-only.** An edited doc writes a new revision; never
+  mutate an existing one. Pre-transform bytes may be kept as an optional engine-side
+  **source cache** (re-transform/audit only, never detection).
+- **`Store`, `blobs`, and `config` are constructor-injected providers.** Never call
+  `os.ReadFile`/`os.WriteFile` for blobs or config directly, anywhere. `config` has
+  a read **and** write half, and config is **engine-owned** (`project.yml` is its
+  import/export form, 0006); the engine owns one central DB (registry + index +
+  cursors + ingestion watermark + history).
+- **Change-detection lives inside each connector's `Pull`.** No `StateStrategy`.
+  Only change-token connectors persist state (an opaque cursor); date/hash detection
+  is derived from the index, where `content_hash` holds the **source (pre-transform)
+  hash**.
+- **A source's destination is the config block it's under.** No per-source `dest`
+  field. Many sources may share a folder; each artifact is owned by one source
+  (`source_key`). No two sources in a folder claim the same path.
+- **The ingestion watermark advances on ack, not on run.** A run never advances it;
+  only a downstream `ack_ingested` does (0011) — this is what makes deltas survive
+  multiple runs between ingestions.
 - **Failure isolation is per-source and per-item, never per-project.** A `Pull`
-  error fails that source; a transform error fails that item; the run continues
-  and still emits a payload. Folder batching groups order/reporting/policy —
-  never fate. **Do not add a per-source lifecycle hook** (it erodes isolation).
+  error fails that source; a transform error fails that item (no `raw/` artifact is
+  written for it); the run continues and the on-demand payload still lists
+  everything that succeeded. Folder batching groups order/reporting/policy — never
+  fate. **Do not add a per-source lifecycle hook** (it erodes isolation).
+- **Vaults are silt-agnostic; the app is pointed at them.** A vault is `CLAUDE.md` +
+  `raw/` + `wiki/` (+ a `silt.md` pointer on init) and holds no engine state. No
+  `workspace.yml`, no submodule. The binary and its commands are **`silt`** (not
+  `wiki` — `wiki/` is the output).
 
 ## Working agreement (how to build with me)
 
@@ -57,7 +76,8 @@ build task:
 - Full architecture, interfaces, config, pipeline, milestones →
   `docs/architecture.md`
 - Why a given decision was made (and why some things were deliberately _not_
-  built) → `docs/decisions/`
+  built) → `docs/decisions/` (the topology, raw/transform model, UI/API, and
+  consumption protocol are ADRs 0006–0011)
 
 ## Conventions
 
