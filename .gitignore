@@ -17,3 +17,6 @@ go.work.sum
 # Env / editor
 .env
 .DS_Store
+
+# stray root build output (go build ./...)
+/silt
