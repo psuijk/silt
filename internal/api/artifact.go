@@ -1,0 +1,69 @@
+// Package api holds silt's internal seam interfaces and domain types — the
+// contract between core and the adapters (connectors, transformers, store,
+// manifest writers, server). It is internal on purpose: silt is an app, not an
+// importable library (docs/architecture.md §4, ADR 0014).
+package api
+
+import "time"
+
+// Seq is a monotonic index sequence assigned to each RawArtifact as it is
+// indexed (backed by the SQLite rowid). The ingestion watermark is a Seq:
+// "pending" = artifacts whose Seq is greater than the last-ingested Seq (0011).
+type Seq int64
+
+// RawContent is what a Connector.Pull yields for one source item: the native
+// bytes as fetched, plus enough metadata to index and lay it out. It is also the
+// in/out of Transformer.Apply (fetched content in, ingestion-input out). It is
+// not yet persisted — the engine writes it under raw/ and records a RawArtifact.
+type RawContent struct {
+	SourceID   string            // stable id of this item within its source
+	MIME       string            // native mime of Bytes
+	Bytes      []byte            // the content itself
+	Title      string            // optional human label (flows to ArtifactRef.Title)
+	OccurredAt *time.Time        // semantic timestamp (e.g. meeting date), if the source has one
+	Metadata   map[string]string // connector-specific extras, exposed to layout as {meta.<key>}
+}
+
+// RawArtifact is one immutable, indexed ingestion-input file — the row that
+// points at a file under a vault's raw/. When a source transforms, that file is
+// the transform output; otherwise it is the fetched bytes. Append-only: an edited
+// doc writes a new Revision, never mutates an existing one (§3).
+type RawArtifact struct {
+	Seq         Seq        // monotonic index sequence / identity (0011)
+	ProjectID   string     // owning project/vault id (Vault.ID)
+	SourceKey   string     // which source owns this artifact
+	SourceType  string     // the source's connector type
+	SourceID    string     // item id within the source
+	Revision    int        // monotonic per SourceID; a changed item = a new revision
+	FetchedAt   time.Time  // when silt pulled it
+	OccurredAt  *time.Time // semantic timestamp, if any
+	NativeMIME  string     // mime of the source (pre-transform) bytes
+	ContentHash string     // hash of the SOURCE (pre-transform) bytes — the detection key (0007)
+	PayloadPath string     // path to the raw/ file on disk
+	Title       string     // optional human label
+	Metadata    map[string]string
+}
+
+// SourceCache is the optional retained pre-transform bytes for a transformed
+// artifact, kept engine-side so the transform can be re-run without re-fetching
+// (and for audit). Not used for detection — that is RawArtifact.ContentHash
+// (0007). There is no downstream derived/ layer.
+type SourceCache struct {
+	RawArtifactSeq Seq    // the RawArtifact this cache produced
+	Transformer    string // which transformer was applied
+	Path           string // engine-side path to the cached pre-transform bytes
+	CreatedAt      time.Time
+}
+
+// ArtifactRef is a pointer + light provenance drawn from the index — never a
+// file body. The payload manifest is assembled entirely from these, which is what
+// lets it stay a manifest of pointers (§4.4, ADR 0002).
+type ArtifactRef struct {
+	SourceKey  string
+	SourceType string
+	Path       string     // the raw/ file the manifest points at
+	Title      string     // optional
+	OccurredAt *time.Time // optional
+	FetchedAt  time.Time
+	Revision   int
+}
