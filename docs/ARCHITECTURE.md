@@ -41,8 +41,7 @@ editing engine core.
 | Persistence                                     | `Store`             | writing a store impl (SQLite now, Postgres later)                    |
 | Invocation / triggers / UIs                     | `Engine` + adapters | writing a new adapter over the engine API — trigger (CLI, cron, webhook), UI transport (Connect), or agent surface (MCP); §9, 0009–0011 |
 
-Note there is **no separate change-detection abstraction** — see §4.3 for why it
-folded into `Connector`.
+Change detection is not a separate axis — it lives inside each `Connector` (§4.3).
 
 A **second class** of extension complements this table: **lifecycle seams** —
 batch boundaries in the run loop (project, folder, …) with `begin`/`finalize`
@@ -142,8 +141,8 @@ storage-agnostic.
   (`project.yml` is its engine-owned import/export form; §7, 0006).
   Authored grouped-by-destination (folders, with sources nested under them); the
   parser flattens it to a flat `[]SourceConfig`, each carrying its resolved
-  `(dest, layout)` from its block. Each connector decodes its own `config:` block
-  (§4.5).
+  `(dest, layout)` from its block. Each connector decodes its own `config:` block via
+  `ParseConfig` into `SourceConfig.Decoded` (§4.1).
 - **`Job`** — a queued unit for async triggers (§9): `Project`, `SourceKey?`,
   `EventID?` (idempotency), `Status`, timestamps, `Attempts`.
 - **`RunReport`** — per-source counts (pulled/written/transformed/**failed**),
@@ -160,7 +159,10 @@ Go interfaces on the exported surface; concrete impls register by string key.
 ```go
 type Connector interface {
     Type() string
-    ParseConfig(raw yaml.Node) (SourceConfig, error)
+    // ParseConfig decodes + validates THIS connector's `config:` block into its own
+    //   typed config; the engine attaches it onto SourceConfig.Decoded and Pull
+    //   reads it back off cfg. Connector-specific schema stays here, not in core.
+    ParseConfig(raw yaml.Node) (any, error)
     // Pull compares the source against what's already indexed for THIS source
     // (via existing) and returns only new/changed content. A date-based source
     // returns many; a single-doc source returns 0 or 1. Token-based sources
@@ -196,7 +198,7 @@ type Transformer interface {
 
 **Transform is deterministic and non-interpretive** — it reshapes (format/OCR) or
 redacts, but never summarizes or interprets; interpretation is ingestion's sole job
-(0007). Otherwise `raw/` would be a summary and ingestion would summarize a summary.
+(0007).
 
 Two implementation kinds:
 
@@ -216,25 +218,22 @@ the project. Because the fetched bytes are cached first (§6.2 / 0007), a re-run
 after fixing the transformer regenerates `raw/` from the cache with **no re-fetch**
 (a cache-off source re-fetches).
 
-### 4.3 Why there is no `StateStrategy`
+### 4.3 Change detection (inside `Pull`)
 
-Earlier drafts had a pluggable change-detection object. It's gone: **detection
-is intrinsic to each connector**, because "what's new" is almost always
-_derivable from what you already hold_, and each connector knows its own answer.
+Detection is intrinsic to each connector: "what's new" is almost always _derivable
+from what you already hold_, so each connector answers it inside `Pull`.
 
-- **Date-based** (Read.ai, Jira): "what's new" = everything after the latest
-  item I already have. `existing.Latest()` gives that; the connector queries its
-  API for anything newer. **No persisted state** — the folder/index _is_ the
-  bookmark.
-- **Content-hash** (a hand-dropped `.md`, or any source with no cursor): "did it
-  change" = `!existing.HasHash(hashOfFetched)`. Also derivable; **no persisted
+- **Date-based** (Read.ai, Jira): new = everything after the latest item already
+  held. `existing.Latest()` gives that; the connector queries its API for anything
+  newer. **No persisted state** — the index _is_ the bookmark.
+- **Content-hash** (a hand-dropped `.md`, or any source with no cursor): changed =
+  `!existing.HasHash(hashOfFetched)`, against the source hash (§6.1). **No persisted
   state.**
-- **Change-token** (Google Docs via Drive `changes`): the token is opaque and
-  has **no representation in the files** — you can't reconstruct it from what
-  you hold. This is the _one_ case needing persisted state, so it's the _only_
-  thing in the cursor store.
+- **Change-token** (Google Docs via Drive `changes`): the token is opaque with no
+  representation in the files, so it is the _one_ case needing persisted state — the
+  cursor store.
 
-Cardinality is likewise just a property of a connector's `Pull`, not a separate
+Cardinality is likewise just what a connector's `Pull` returns, not a separate
 concept: Read.ai returns many (one-to-many), each Google Doc returns one
 (one-to-one). The run loop iterates whatever comes back — identical code.
 
@@ -311,7 +310,8 @@ Generic `Registry[T]` keyed by string, populated at `init()` — **all Go types
 are compiled in** (external behavior enters via the exec transformer, §5).
 `Engine` receives registries **and a `Store`** by construction (DI) so tests
 inject fakes. Per-source `config:` blocks stay as raw `yaml.Node`, decoded by the
-resolved connector's `ParseConfig` — schema knowledge stays in the connector.
+resolved connector's `ParseConfig`, which returns a typed connector config the
+engine attaches to `SourceConfig.Decoded` — schema knowledge stays in the connector.
 
 ---
 
@@ -395,21 +395,37 @@ transformer: transform is rare/optional, so most artifacts never touch one, and 
 `raw/` path must resolve for every artifact regardless — a storage/config concern,
 not a transformer one.)
 
-**Destination is a config block, not a per-source field.** Config is grouped by
-destination folder (§7): several sources are listed _under_ a folder, and that
-nesting — not a `dest:` field on each source — is what says where their files
-land. Many sources may share one folder; each artifact is owned by exactly one
-source (`source_key`). This is what makes a mixed folder work — e.g.
-`raw/references/` holding two change-token Google Docs _and_ a hand-dropped
-`.md`, each from its own source, each detected its own way, disentangled in the
-index by `source_key`. Two rules: within a folder, no two sources claim the same
-file path; and there is **no per-source destination override** — a source's
-files always land in the block it's written under, so a source can never
-secretly redirect elsewhere.
+**Destination is the folder a source is written under, not a field on the source.**
+Sources are nested under a folder heading in `project.yml` (§7), and that nesting is
+what sets where their files land — there is no `dest:` on a source. For example:
+
+```yaml
+raw:
+  references: # ← this heading IS the destination: raw/references/
+    sources:
+      - { type: gdoc,  key: arch-guide,         config: { doc_id: 1AbC } }
+      - { type: gdoc,  key: security-standards, config: { doc_id: 9XyZ } }
+      - { type: local, key: hand-notes,         config: { glob: "inbox/*.md" } }
+```
+
+All three land in `raw/references/` — a **mixed folder**: two change-token Google
+Docs and a hand-dropped `.md`, each a separate source, each detected its own way,
+kept apart in the index by `source_key`:
+
+```
+raw/references/
+├── architecture-guide.md   # source_key = arch-guide         (gdoc, change-token)
+├── security-standards.md   # source_key = security-standards (gdoc, change-token)
+└── meeting-notes.md        # source_key = hand-notes          (local, content-hash)
+```
+
+Two rules keep this unambiguous: within a folder, no two sources may resolve to the
+same file path; and a source has **no destination override** — its files always land
+in the folder it's written under, never elsewhere.
 
 Folder-level settings (`layout`, and per-folder transform defaults / **cache
-retention** — 0007) are stated **once** on the block and apply to every source in
-it, overridable per source where it makes sense. `layout`:
+retention** — 0007) are stated **once** on the block, apply to every source in it,
+and **inherit into nested folders** (0012), overridable at any level. `layout`:
 
 ```yaml
 references: # the folder IS the block heading
@@ -422,6 +438,23 @@ The parser folds this grouped form into a flat list of resolved sources — each
 carrying its resolved `(dest, layout)` — so everything downstream (`SourceConfig`,
 the pipeline, the resolver) is unchanged; grouping is purely an authoring/parse
 concern.
+
+**Folders nest** via a `folders:` key, forming a tree; sources may sit at any level
+and settings inherit downward, overridable at each level (0012). The parser
+accumulates the path segments + effective settings and still flattens to the same
+per-source list — nesting changes authoring, not the pipeline:
+
+```yaml
+references:
+  layout: "{title}.md" # inherited below
+  sources: [{ type: gdoc, key: arch-guide, … }] # → raw/references/
+  folders:
+    legal: # → raw/references/legal/
+      sources: [{ type: gdoc, key: msa, … }]
+    technical:
+      layout: "{source_id}/{revision}.{ext}" # overrides inherited
+      sources: [{ type: local, key: specs, … }]
+```
 
 The **`PathResolver`** expands the template per artifact, governed by:
 
@@ -527,7 +560,8 @@ output:
 
 Read top-to-bottom, `raw:` _is_ the `raw/` tree. A source's `transform` (string
 built-in **or** `exec` object) and `triggers.webhook` stay per-source; `layout`
-(and folder defaults like cache retention, 0007) live on the block. `triggers.webhook` and
+(and folder defaults like cache retention, 0007) live on the block, and folders nest
+via `folders:` with settings inheriting downward (0012). `triggers.webhook` and
 `schedule` are consumed only by `serve`. The parser flattens this into the same
 per-source list the engine already consumes — grouping changes authoring, not
 the pipeline.
@@ -552,10 +586,10 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
     for folder in cfg.Folders (filtered by scope):
         fctx := folder.begin()                   // FOLDER begin — reserved: resolve transform defaults / retention (empty in v1)
         for source in folder.Sources:            // SOURCE = unit of work; NO lifecycle hook (deliberate, §8.2)
-            conn := connectors.Get(source.Type); scfg := conn.ParseConfig(source.RawConfig)
+            conn := connectors.Get(source.Type); source.Decoded = conn.ParseConfig(source.RawConfig)  // typed connector cfg
             existing := store.ExistingFor(project, source.Key)   // index view, scoped by source_key
             cursor   := store.CursorFor(project, source.Key)     // opaque; token connectors only
-            news, err := conn.Pull(ctx, scfg, existing, cursor)  // DETECTION lives inside Pull
+            news, err := conn.Pull(ctx, source, existing, cursor)  // DETECTION inside Pull; reads source.Decoded
             if err != nil: report.Fail(source, err); continue    // source-level isolation; run continues
             if dryRun: report.Plan(source, news); continue
             for item in news:                    // ITEM pipeline = FIXED stages (recognized, not pluggable, §8.2)
@@ -610,17 +644,13 @@ decision) from "nobody considered it" (an omission). It's meant to be a living
 decision log: when a "recognized" seam gets a concrete feature, promote it and
 note the promotion.
 
-**Test for committing a lifecycle seam now** (both must hold, else document as
-"recognized, not built"): (a) can you name a specific feature that will use it?
-(b) does leaving it out force a _restructure_ later, not just a localized change?
-
-| Level                                        | Status                          | Hook today                                         | Named future use                                                                                                | Why this call                                                                                                                        |
-| -------------------------------------------- | ------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; shared API rate budget; global orphan sweep                                        | the engine **registry** exists now (0006) and `update-all` loops it; the lifecycle _hooks_ (dashboard/budget/sweep) remain localized to add later |
-| Project (one vault)                          | **Committed, active**           | run recorded (`finalize`); payload composed on demand (0011) | already in use                                                                                     | run-recording per project _is_ the project finalize; the payload is no longer composed here (0011)                                    |
-| Folder (`dest` block)                        | **Committed, hooks empty**      | `begin`/`finalize` present, no-op                  | transform defaults + **cache retention** keep/drop (resolve in `begin`, 0007); retention _prune_ of old artifacts (in `finalize` vs. the complete new state) | flat→nested _is_ a restructure; concrete features named; empty hooks cost ~nothing                       |
-| Source (one connector)                       | **Deliberately flat — no seam** | none, on purpose                                   | —                                                                                                               | source is the atom of failure isolation; a per-source `finalize` would invite sibling-state coupling. The absence _is_ the decision. |
-| Item pipeline (`pull→cache→transform→write raw→index`) | Recognized as fixed   | fixed stages                                       | validation/scan stage; classify-and-route-to-dest stage                                                         | no named feature yet; adding a stage later is localized; a generic staged pipeline is speculative complexity to avoid now            |
+| Level                                        | Status                          | Hook today                                         | Named future use                                                                                                |
+| -------------------------------------------- | ------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; shared API rate budget; global orphan sweep                                        |
+| Project (one vault)                          | **Committed, active**           | run recorded (`finalize`); payload composed on demand (0011) | already in use                                                                                     |
+| Folder (`dest` block)                        | **Committed, hooks empty**      | `begin`/`finalize` present, no-op                  | transform defaults + **cache retention** (resolve in `begin`, 0007); retention _prune_ (in `finalize`)          |
+| Source (one connector)                       | **Deliberately flat — no seam** | none, on purpose                                   | —                                                                                                               |
+| Item pipeline (`pull→cache→transform→write raw→index`) | Recognized as fixed   | fixed stages                                       | validation/scan stage; classify-and-route-to-dest stage                                                         |
 
 The two committed lifecycle seams (project, folder) explain the nested loop shape
 in §8.1. The cross-project **registry** now exists (0006, drives `update-all`), but
@@ -667,10 +697,9 @@ requirement — so pull and push share 100% of the ingestion path.
 append-only raw + index-derived detection mean a double-fire yields no duplicate
 artifact; `UNIQUE(event_id)` on enqueue is the cheap first line.
 
-**Deployment footgun to avoid:** _one deployment, many triggers_ — don't run
-local CLI against one SQLite file and a cloud server against another (state
-forks). If cloud, the manual trigger becomes `POST /trigger`, sharing the
-webhook's path, not a divergent local CLI.
+**One store per deployment.** Local (CLI + UI + local `serve`) share one SQLite; a
+cloud deployment has its own store. When cloud, the manual trigger is `POST
+/trigger` on the same `serve` process, so local and cloud stay on one store.
 
 **Recommended sequence:** CLI first; then **`serve` with the Connect API + MCP**
 early, because the local UI (native shell, 0009) and the ingesting agent (0011)
@@ -685,7 +714,7 @@ worker path last, at the cloud move, sharing the same `serve` process and route 
 - **CLI: no Docker.** A single static Go binary is the distribution; Docker only
   adds volume-mount/uid/gid/cred friction for a local tool.
 - **Native app: a thin shell over `serve`.** The local UI is a native window
-  (Tauri / Electron / webview — 0009) that spawns `silt serve` on localhost and
+  (Tauri, 0009) that spawns `silt serve` on localhost and
   loads the web UI against it: native locally, the **same Connect API** as cloud.
 - **`serve`: containerized.** One binary, multiple entrypoints (`silt update`,
   `silt serve`); `serve` hosts the Connect API, the MCP server, and the
@@ -716,7 +745,7 @@ silt/                    # monorepo
 │                        #   imports engine. `silt serve` IS the go server. (§9, 0010/0011)
 └── apps/                # ALL frontends (Connect clients; never import engine)
     ├── web/             # web UI
-    ├── desktop/         # native shell (Tauri/Electron/webview) — spawns `silt serve`, loads apps/web (0009)
+    ├── desktop/         # native shell (Tauri) — spawns `silt serve`, loads apps/web (0009)
     └── extension/       # browser extension: add a Drive/SharePoint doc to a vault's sources
 ```
 
@@ -821,28 +850,24 @@ vault is a git repo — the engine does not colocate with vaults (§2). Guidance
 
 Wiki writing/merging (agent's job — never write `wiki/`); **inlining file bodies
 into the payload** (it's a manifest of pointers, always); auto-detected
-transforms (declared only; single decision point left for later); external
-message broker (SQLite `job` table suffices); horizontal scale / Postgres (the
-`Store` seam is ready, unbuilt); auth / multi-tenant identity (deferred to the
-cloud/`serve` boundary, 0009); dynamic Go plugins (rejected — exec transformer is
-the cleaner boundary); cross-project lifecycle hooks and a pluggable staged item
-pipeline (recognized as future seams but deliberately unstructured — see the §8.2
-register).
+transforms (declared only; a future `Detect()` point is left open); external
+message broker (the SQLite `job` table is used); horizontal scale / Postgres
+(deferred — `Store` seam ready); auth / multi-tenant identity (deferred to the
+cloud/`serve` boundary, 0009); dynamic Go plugins (external transformers via `exec`,
+§5); cross-project lifecycle hooks and a pluggable staged item pipeline (future
+seams — §8.2 register).
 
 ---
 
-## 17. Language decision: Go
+## 17. Language: Go
 
-Chosen, reversing an earlier lean toward Python: value was expected in the
-transform/LLM steps (Python's turf), but transform is **conditional and rare** —
-most of the system is plumbing (connectors, index, storage, DB, CLI, server),
-Go's home turf. Core seams are interfaces (idiomatic Go OCP);
-module-as-contract gets **compile-time** enforcement; single static binary
-(cgo-free via `modernc.org/sqlite`) is ideal for a reused module and the
-container image; deferred concurrency and the `serve` worker are nearly free with
-goroutines. The one place Go forced a change — dynamic transformer loading —
-became the _better_ design: external transformers behind a process boundary (§5),
-language-agnostic, keeping Python's format/OCR/LLM ecosystem where it's needed.
+Go, for the plumbing that is most of the system (connectors, index, storage, DB,
+CLI, server). Core seams are interfaces (idiomatic Go OCP); the engine module is a
+**compile-time-enforced** contract; a single static binary (cgo-free via
+`modernc.org/sqlite`) suits both a reused module and the container image; the
+deferred concurrency and the `serve` worker are near-free with goroutines. External
+transformers live behind a process boundary (§5), language-agnostic. Full rationale:
+ADR 0001.
 
 ---
 
@@ -874,13 +899,7 @@ engine fakes; **webhooks**: signature rejection, enqueue idempotency (duplicate
 1. **Read.ai access path:** REST vs. Read.ai MCP server — changes the `readai`
    connector's `Pull` (auth, pagination, "list since date") _and_ whether Read.ai
    can emit webhooks for M9.
-2. **Manifest richness/ordering:** default is delta (`since_last_ingestion`),
-   grouped by `dest`, with light descriptors (title/date). Confirm that's the right
-   default vs. full-index or chronological-across-sources.
-3. **Native shell tech:** Tauri vs. Electron vs. a minimal webview for
-   `apps/desktop` — deferred implementation choice (0009); all wrap the same web UI
-   over the Connect API.
-4. **External transformer program home:** interim `vault/transformers/`; revisit
+2. **External transformer program home:** interim `vault/transformers/`; revisit
    when transforms land (M6/M7) — likely relocate engine-side once the vault stays
    fully silt-agnostic.
 
