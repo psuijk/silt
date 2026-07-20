@@ -146,7 +146,7 @@ storage-agnostic.
 - **`Job`** — a queued unit for async triggers (§9): `Project`, `SourceKey?`,
   `EventID?` (idempotency), `Status`, timestamps, `Attempts`.
 - **`RunReport`** — per-source counts (pulled/written/transformed/**failed**),
-  captured errors (incl. transformer stderr), whether payload was rewritten.
+  captured errors (incl. transformer stderr), per-run status + timings.
 
 ---
 
@@ -277,13 +277,17 @@ additive.
 ### 4.5 Store — _knows persistence_
 
 Everything durable is behind one interface so SQLite→Postgres is an adapter swap.
-**Content files are NOT here — they stay on disk; the store holds the index,
-cursors, the ingestion watermark, run history, and the job queue.** (The vault
-registry and source config live behind the injected `config` provider, §6.3; Store
-holds per-project operational state.)
+**File content is NOT here — it lives on disk behind the `blobs` provider (§6.3);
+`Store` holds the registry, source config, index, cursors, the ingestion watermark,
+run history, and the job queue** (0013).
 
 ```go
 type Store interface {
+    // registry + source config (durable; 0013)
+    ListProjects() ([]Vault, error)                        // `silt list` / update-all
+    RegisterProject(v Vault) error                         // `silt init`
+    LoadConfig(project string) (ProjectConfig, error)
+    SaveConfig(project string, cfg ProjectConfig) error    // UI config-write (add/remove source)
     // per-source views for detection (§4.1) — scoped by source_key
     ExistingFor(project, sourceKey string) (Existing, error)
     CursorFor(project, sourceKey string) (Cursor, error)   // opaque; only token connectors use it
@@ -308,7 +312,7 @@ type Store interface {
 
 Generic `Registry[T]` keyed by string, populated at `init()` — **all Go types
 are compiled in** (external behavior enters via the exec transformer, §5).
-`Engine` receives registries **and a `Store`** by construction (DI) so tests
+`Engine` receives registries, a `Store`, and `blobs` by construction (DI) so tests
 inject fakes. Per-source `config:` blocks stay as raw `yaml.Node`, decoded by the
 resolved connector's `ParseConfig`, which returns a typed connector config the
 engine attaches to `SourceConfig.Decoded` — schema knowledge stays in the connector.
@@ -475,35 +479,25 @@ The **`PathResolver`** expands the template per artifact, governed by:
 The optional pre-transform **source cache** (§4.2 / 0007), when kept, uses the same
 resolver against an **engine-side** cache base — never inside the vault.
 
-### 6.3 Storage & config chokepoints (v1 discipline)
+### 6.3 The blob chokepoint (v1 discipline)
 
-**Every blob write goes through one internal function; every config read _and
-write_ goes through one internal door.** Not interfaces, not registries — just a
-single door each. `blobs.Write(path, data)` wraps the filesystem; the `config`
-provider has both a **read** half (`config.Load(project)`) and a **write** half
-(`config.Save` — add/remove a source), because the UI edits config now (0009).
-Config is **engine-owned** (0006): the v1 provider reads/writes the engine's store,
-with `project.yml` as an import/export representation rather than a live vault file.
-Nothing else in the codebase touches the filesystem for blobs, or the config store,
-directly.
+**Every file-content write and read goes through one internal door: the `blobs`
+provider.** `blobs.Write(path, data)` / `blobs.Read(path)` wrap the filesystem;
+nothing else in the codebase touches the disk for `raw/` or source-cache content
+directly. Config is **not** a file concern — it lives in `Store` (0013), and
+`project.yml` is only import/export helpers over it.
 
 This costs almost nothing now and is the difference between extension and rewrite
-later (§20). The assumption "blobs live on local disk / config comes from the local
-engine store" then exists in exactly _one_ place, so swapping in object storage or a
-hosted config provider is changing one function body, not hunting fifty call sites. The
-failure mode this prevents is not a wrong abstraction — it's the same syscall
-memorized across the code, which is what turns a provider swap into a refactor.
-Applies equally to blob _reads_ (transform inputs, re-derivation) and to the
-`.state`/cursor path if any file access remains outside `Store`.
+later (§20). The assumption "blobs live on local disk" then exists in exactly _one_
+place, so swapping in object storage is changing one function body, not hunting
+fifty call sites. Applies equally to blob _reads_ (transform inputs, re-derivation).
 
-**Inject these the same way as `Store`.** `Engine` already receives `Store` and
-the registries by construction (§4.6); the `blobs` and `config` providers go in
-that same constructor (and a future auth provider for cloud, 0009, injects the same
-way). Their v1 implementations are the local-disk defaults;
-embedding later passes different implementations to the same constructor. Doing
-this from day one means there's no internal-function→injected-provider migration
-to anticipate — the seam is injected from the start, so the eventual swap is one
-constructor argument and call sites never change.
+**Inject `blobs` the same way as `Store`.** The `Engine` constructor receives the
+registries, `Store`, and `blobs` (a future auth provider for cloud, 0009, injects
+the same way). Their v1 implementations are the local-disk / SQLite defaults;
+embedding later passes different implementations to the same constructor — the seam
+is injected from the start, so the eventual swap is one constructor argument and
+call sites never change.
 
 ---
 
@@ -511,7 +505,7 @@ constructor argument and call sites never change.
 
 Declarative — which connectors feed which folders, with what params, how the
 payload is composed, and (optional) push addressing. This is the **import/export
-form** of the engine-owned config (0006); its live home is the engine store (§6.3).
+form** of the engine-owned config (0006/0013); its live home is `Store`.
 **Grouped by destination** (§6.2):
 the top level of `raw:` is the `raw/` tree itself, folder-level settings sit once
 on each block, and each source is one tight line carrying only what's unique to
@@ -580,10 +574,10 @@ future folder/project policy has a home without a rewrite.
 
 ```
 Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
-    cfg = loadAndValidate(project/project.yml)   // grouped-by-folder; each source pre-resolved with (dest, layout)
+    cfg = store.LoadConfig(project)              // from Store (0013); folder tree, sources pre-resolved with (dest, layout)
     report := newRunReport(project)              // PROJECT lifecycle begins
 
-    for folder in cfg.Folders (filtered by scope):
+    for folder in cfg.folderTree (walk; filtered by scope):  // nested per 0012; sources pre-flattened+resolved
         fctx := folder.begin()                   // FOLDER begin — reserved: resolve transform defaults / retention (empty in v1)
         for source in folder.Sources:            // SOURCE = unit of work; NO lifecycle hook (deliberate, §8.2)
             conn := connectors.Get(source.Type); source.Decoded = conn.ParseConfig(source.RawConfig)  // typed connector cfg
@@ -737,7 +731,7 @@ silt/                    # monorepo
 │   │                    #   Existing, Cursor), domain structs, Registry, Engine — the contract
 │   ├── core/            # engine.go (Run), registry.go, pathresolver.go (§6.2), exec.go (§5), manifest.go
 │   ├── store/           # sqlite/ (modernc driver, sqlc queries, migrations); Store impl
-│   ├── providers/       # blobs + config providers (local-disk / engine-store defaults, §6.3)
+│   ├── providers/       # blobs provider (local-disk default; §6.3)
 │   ├── connectors/      # readai.go (date), jira.go (date), gdoc.go (token), local.go (hash)
 │   ├── transformers/    # docx_to_md.go, pdf_ocr_to_md.go, redact.go (built-ins)
 │   └── manifests/       # markdown_manifest.go (self-describing, 0008)
@@ -950,7 +944,6 @@ a different one to the same constructor.
 
 | Seam           | v1 implementation                                      | Embedded implementation                                                                   | Kept swappable by                                                  |
 | -------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `ConfigSource` | reads/writes the local engine store (`project.yml` = import/export) | config generated per-user, a DB row / host store, many tenants, concurrent writers | injected `config` provider + `config.Load`/`Save` chokepoint (§6.3) |
 | `BlobStore`    | vault `raw/` + engine-side source cache via `PathResolver`         | per-tenant blob content in object storage (prefixes/buckets), across backend instances    | injected `blobs` provider + `blobs.Write`/`Read` chokepoint (§6.3) |
 
 These pass the §8.2 seam test (a named feature — embedding; and retrofitting
@@ -959,6 +952,11 @@ restructure, not a localized change). Because the seam is injected from the
 start, "swap the implementation" is one constructor argument and call sites never
 change — so there is no internal-to-injected migration to plan for, only a new
 implementation to write when embedding actually arrives.
+
+**Config + registry are not a provider seam** — they live in `Store` (0013), so
+embedding tenant-keys them and rides the same `Store` swap (SQLite → Postgres). Only
+if a host insisted on owning config in _its own_ schema would a `ConfigSource`
+provider be worth writing — a localized add then, not now.
 
 ### The defining lens (for future decisions)
 

@@ -23,11 +23,11 @@ store.
 - **Raw is immutable and append-only.** An edited doc writes a new revision; never
   mutate an existing one. Pre-transform bytes may be kept as an optional engine-side
   **source cache** (re-transform/audit only, never detection).
-- **`Store`, `blobs`, and `config` are constructor-injected providers.** Never call
-  `os.ReadFile`/`os.WriteFile` for blobs or config directly, anywhere. `config` has
-  a read **and** write half, and config is **engine-owned** (`project.yml` is its
-  import/export form, 0006); the engine owns one central DB (registry + index +
-  cursors + ingestion watermark + history).
+- **`Store` and `blobs` are constructor-injected providers; config lives in `Store`.**
+  Never call `os.ReadFile`/`os.WriteFile` for blob content directly — it goes through
+  `blobs`. The engine owns one central DB behind `Store` (registry + source config +
+  index + cursors + ingestion watermark + history); `project.yml` is import/export
+  helpers over it (0006/0013). There is **no** separate `config` provider.
 - **Change-detection lives inside each connector's `Pull`.** No `StateStrategy`.
   Only change-token connectors persist state (an opaque cursor); date/hash detection
   is derived from the index, where `content_hash` holds the **source (pre-transform)
@@ -77,7 +77,7 @@ build task:
   `docs/architecture.md`
 - Why a given decision was made (and why some things were deliberately _not_
   built) → `docs/decisions/` (the topology, raw/transform model, UI/API, and
-  consumption protocol are ADRs 0006–0011)
+  consumption protocol are ADRs 0006–0013)
 
 ## Conventions
 
