@@ -45,8 +45,15 @@ func Open(path string) (*Store, error) {
 // Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// nopLogger silences goose's default stdout chatter; we surface errors via return.
+type nopLogger struct{}
+
+func (nopLogger) Fatalf(string, ...any) {}
+func (nopLogger) Printf(string, ...any) {}
+
 func migrate(db *sql.DB) error {
 	goose.SetBaseFS(migrationsFS)
+	goose.SetLogger(nopLogger{})
 	if err := goose.SetDialect("sqlite3"); err != nil {
 		return fmt.Errorf("store: goose dialect: %w", err)
 	}
