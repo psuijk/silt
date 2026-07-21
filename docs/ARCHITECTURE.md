@@ -145,8 +145,8 @@ storage-agnostic.
   (`project.yml` is its engine-owned import/export form; §7, 0006).
   Authored grouped-by-destination (folders, with sources nested under them); the
   parser flattens it to a flat `[]SourceConfig`, each carrying its resolved
-  `(dest, layout)` from its block. Each connector decodes its own `config:` block via
-  `ParseConfig` into `SourceConfig.Decoded` (§4.1).
+  `(Dest, NameTemplate)` from its block. Each connector decodes its own `config:`
+  block via `ParseConfig` into `SourceConfig.FetchParams` (§4.1).
 - **`Job`** — a queued unit for async triggers (§9): `Project`, `SourceKey?`,
   `EventID?` (idempotency), `Status`, timestamps, `Attempts`.
 - **`RunReport`** — per-source counts (pulled/written/transformed/**failed**),
@@ -165,8 +165,8 @@ by string key.
 type Connector interface {
     Type() string
     // ParseConfig decodes + validates THIS connector's `config:` block into its own
-    //   typed config; the engine attaches it onto SourceConfig.Decoded and Pull
-    //   reads it back off cfg. Connector-specific schema stays here, not in core.
+    //   typed params; the engine attaches them to SourceConfig.FetchParams and Pull
+    //   reads them back off cfg. Connector-specific schema stays here, not in core.
     ParseConfig(raw yaml.Node) (any, error)
     // Pull compares the source against what's already indexed for THIS source
     // (via existing) and returns only new/changed content. A date-based source
@@ -319,7 +319,7 @@ are compiled in** (external behavior enters via the exec transformer, §5).
 `Engine` receives registries, a `Store`, and `blobs` by construction (DI) so tests
 inject fakes. Per-source `config:` blocks stay as raw `yaml.Node`, decoded by the
 resolved connector's `ParseConfig`, which returns a typed connector config the
-engine attaches to `SourceConfig.Decoded` — schema knowledge stays in the connector.
+engine attaches to `SourceConfig.FetchParams` — schema knowledge stays in the connector.
 
 ---
 
@@ -442,7 +442,7 @@ references: # the folder IS the block heading
 
 Omitting `layout` defaults to `{source_id}.{ext}` (latest-only, 0015).
 The parser folds this grouped form into a flat list of resolved sources — each
-carrying its resolved `(dest, layout)` — so everything downstream (`SourceConfig`,
+carrying its resolved `(Dest, NameTemplate)` — so everything downstream (`SourceConfig`,
 the pipeline, the resolver) is unchanged; grouping is purely an authoring/parse
 concern.
 
@@ -578,16 +578,16 @@ future folder/project policy has a home without a rewrite.
 
 ```
 Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
-    cfg = store.LoadConfig(project)              // from Store (0013); folder tree, sources pre-resolved with (dest, layout)
+    cfg = store.LoadConfig(project)              // from Store (0013); folder tree, sources pre-resolved with (Dest, NameTemplate)
     report := newRunReport(project)              // PROJECT lifecycle begins
 
     for folder in cfg.folderTree (walk; filtered by scope):  // nested per 0012; sources pre-flattened+resolved
         fctx := folder.begin()                   // FOLDER begin — reserved: resolve transform defaults / retention (empty in v1)
         for source in folder.Sources:            // SOURCE = unit of work; NO lifecycle hook (deliberate, §8.2)
-            conn := connectors.Get(source.Type); source.Decoded = conn.ParseConfig(source.RawConfig)  // typed connector cfg
+            conn := connectors.Get(source.Type); source.FetchParams = conn.ParseConfig(source.RawConfig)  // connector's fetch params
             existing := store.ExistingFor(project, source.Key)   // index view, scoped by source_key
             cursor   := store.CursorFor(project, source.Key)     // opaque; token connectors only
-            news, err := conn.Pull(ctx, source, existing, cursor)  // DETECTION inside Pull; reads source.Decoded
+            news, err := conn.Pull(ctx, source, existing, cursor)  // DETECTION inside Pull; reads source.FetchParams
             if err != nil: report.Fail(source, err); continue    // source-level isolation; run continues
             if dryRun: report.Plan(source, news); continue
             for item in news:                    // ITEM pipeline = FIXED stages (recognized, not pluggable, §8.2)
@@ -596,7 +596,7 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
                     if retain(source, fctx): cacheFetched(source, item)       // cache pre-transform bytes FIRST (§6.2/0007)
                     content, err = resolveTransformer(t).Apply(ctx, item)     // built-in OR Exec — deterministic (0007)
                     if err != nil: report.FailItem(source, item, err); continue  // no raw/ written; fetched cached; item-level isolation
-                path := resolver.Resolve(project, "raw", source.Resolved, item)   // §6.2 (one stable path per item)
+                path := resolver.Resolve(rawRoot, source.Dest, source.NameTemplate, in)   // §6.2 (one stable path per item)
                 writeFile(path, content)                          // atomic overwrite; content = transform output, else fetched bytes
                 store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // UPSERT (project, source_key, source_id); bumps Seq (0015)
             if cursor.Changed(): store.SaveCursor(project, source.Key, cursor.Get())  // token connectors only

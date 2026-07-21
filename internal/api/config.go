@@ -34,18 +34,19 @@ type FolderConfig struct {
 	Folders []FolderConfig // nested subfolders (0012)
 }
 
-// SourceConfig is one source as the parser resolves it: identity + connector type
-// + the folder it lands in + the layout template, plus its connector `config:`
-// block both raw (RawConfig) and decoded (Decoded, filled by Connector.ParseConfig,
-// §4.1). There is no per-source dest — the folder is the destination (0005).
+// SourceConfig is one source as the parser resolves it. It spans a few domains:
+// identity (Key, Type); placement (Dest = the raw/ folder, NameTemplate = the name/
+// path within it); fetch (RawConfig undecoded → FetchParams, the connector's own
+// params from ParseConfig); and processing (Transform). There is no per-source dest
+// — the folder is the destination (0005).
 type SourceConfig struct {
-	Key       string           // unique source key; owns its artifacts via source_key
-	Type      string           // connector type ("readai", "gdoc", "local", ...)
-	Dest      string           // resolved destination folder path under raw/
-	Layout    string           // resolved layout template (inherited or overridden)
-	RawConfig yaml.Node        // the connector's `config:` block, undecoded
-	Decoded   any              // typed config from Connector.ParseConfig (§4.1)
-	Transform *TransformConfig // optional transform; nil = the default no-transform path
+	Key          string           // unique source key; owns its artifacts via source_key
+	Type         string           // connector type ("readai", "gdoc", "local", ...)
+	Dest         string           // resolved raw/ subfolder the files land in (from folder nesting; not overridable)
+	NameTemplate string           // path template WITHIN Dest (the `layout:` config key; may include subfolders); §6.2
+	RawConfig    yaml.Node        // the connector's `config:` block, undecoded — input to ParseConfig
+	FetchParams  any              // the connector's own params from ParseConfig — how to fetch (gdoc: doc_id, jira: jql)
+	Transform    *TransformConfig // optional transform; nil = the default no-transform path
 }
 
 // TransformConfig declares a source's transform: either a compiled Builtin by name

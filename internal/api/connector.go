@@ -15,7 +15,7 @@ type Connector interface {
 	Type() string
 
 	// ParseConfig decodes + validates THIS connector's `config:` block into its own
-	// typed config. The engine attaches the result to SourceConfig.Decoded; Pull
+	// typed params. The engine attaches the result to SourceConfig.FetchParams; Pull
 	// reads it back off cfg. Connector-specific schema stays here, not in core.
 	ParseConfig(raw yaml.Node) (any, error)
 
