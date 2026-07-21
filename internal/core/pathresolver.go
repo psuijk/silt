@@ -112,8 +112,8 @@ func sanitizeSegment(s string) (string, error) {
 		return "", fmt.Errorf("core: absolute path in path segment %q", s)
 	}
 	if slices.Contains(strings.Split(filepath.ToSlash(s), "/"), "..") {
-			return "", fmt.Errorf("core: path traversal (\"..\") in path segment %q", s)
-		}
+		return "", fmt.Errorf("core: path traversal (\"..\") in path segment %q", s)
+	}
 	return s, nil
 }
 
