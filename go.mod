@@ -1,4 +1,4 @@
-module github.com/psuijkRTS/silt
+module github.com/psuijk/silt
 
 go 1.26.2
 
