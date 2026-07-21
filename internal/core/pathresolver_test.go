@@ -21,87 +21,66 @@ func TestResolve(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:   "default layout, revision 1",
+			name:   "default layout",
 			dest:   "transcripts",
 			layout: "",
-			in:     ResolveInput{SourceID: "mtg-abc", Revision: 1, Ext: "vtt", FetchedAt: fetched},
-			want:   "transcripts/mtg-abc/1.vtt",
+			in:     ResolveInput{SourceID: "mtg-abc", Ext: "vtt", FetchedAt: fetched},
+			want:   "transcripts/mtg-abc.vtt",
 		},
 		{
 			name:   "semantic date + source id",
 			dest:   "transcripts",
 			layout: "{date:2006-01}/{source_id}.{ext}",
-			in:     ResolveInput{SourceID: "mtg-abc", Revision: 1, Ext: "vtt", OccurredAt: &occ, FetchedAt: fetched},
+			in:     ResolveInput{SourceID: "mtg-abc", Ext: "vtt", OccurredAt: &occ, FetchedAt: fetched},
 			want:   "transcripts/2026-07/mtg-abc.vtt",
 		},
 		{
 			name:   "date falls back to fetched when no OccurredAt",
 			dest:   "",
 			layout: "{date:2006-01-02}.md",
-			in:     ResolveInput{SourceID: "x", Revision: 1, Ext: "md", FetchedAt: fetched},
+			in:     ResolveInput{SourceID: "x", Ext: "md", FetchedAt: fetched},
 			want:   "2026-07-20.md",
 		},
 		{
 			name:   "title is slugified",
 			dest:   "references",
 			layout: "{title}.md",
-			in:     ResolveInput{SourceID: "g1", Revision: 1, Title: "ACME Weekly Sync!", FetchedAt: fetched},
+			in:     ResolveInput{SourceID: "g1", Title: "ACME Weekly Sync!", FetchedAt: fetched},
 			want:   "references/acme-weekly-sync.md",
 		},
 		{
 			name:   "meta is slugified",
 			dest:   "references",
 			layout: "{meta.author}.md",
-			in:     ResolveInput{SourceID: "g1", Revision: 1, Metadata: map[string]string{"author": "Jane Doe"}, FetchedAt: fetched},
+			in:     ResolveInput{SourceID: "g1", Metadata: map[string]string{"author": "Jane Doe"}, FetchedAt: fetched},
 			want:   "references/jane-doe.md",
-		},
-		{
-			name:   "revision >1 with {revision} in layout stays clean",
-			dest:   "transcripts",
-			layout: "", // default encodes {revision}
-			in:     ResolveInput{SourceID: "mtg-abc", Revision: 2, Ext: "vtt", FetchedAt: fetched},
-			want:   "transcripts/mtg-abc/2.vtt",
-		},
-		{
-			name:   "revision >1 without {revision} gets .r{n}",
-			dest:   "references",
-			layout: "{title}.md",
-			in:     ResolveInput{SourceID: "g1", Revision: 2, Title: "Arch Guide", FetchedAt: fetched},
-			want:   "references/arch-guide.r2.md",
-		},
-		{
-			name:   "revision 1 without {revision} stays clean",
-			dest:   "references",
-			layout: "{title}.md",
-			in:     ResolveInput{SourceID: "g1", Revision: 1, Title: "Arch Guide", FetchedAt: fetched},
-			want:   "references/arch-guide.md",
 		},
 		{
 			name:    "source_id traversal is rejected",
 			dest:    "transcripts",
 			layout:  "",
-			in:      ResolveInput{SourceID: "../evil", Revision: 1, Ext: "md", FetchedAt: fetched},
+			in:      ResolveInput{SourceID: "../evil", Ext: "md", FetchedAt: fetched},
 			wantErr: true,
 		},
 		{
 			name:    "dest traversal is rejected",
 			dest:    "../escape",
 			layout:  "{title}.md",
-			in:      ResolveInput{SourceID: "g1", Revision: 1, Title: "x", FetchedAt: fetched},
+			in:      ResolveInput{SourceID: "g1", Title: "x", FetchedAt: fetched},
 			wantErr: true,
 		},
 		{
 			name:    "absolute source_id is rejected",
 			dest:    "transcripts",
 			layout:  "",
-			in:      ResolveInput{SourceID: "/etc/passwd", Revision: 1, Ext: "md", FetchedAt: fetched},
+			in:      ResolveInput{SourceID: "/etc/passwd", Ext: "md", FetchedAt: fetched},
 			wantErr: true,
 		},
 		{
 			name:    "unknown token is rejected",
 			dest:    "references",
 			layout:  "{bogus}.md",
-			in:      ResolveInput{SourceID: "g1", Revision: 1, FetchedAt: fetched},
+			in:      ResolveInput{SourceID: "g1", FetchedAt: fetched},
 			wantErr: true,
 		},
 	}
@@ -123,5 +102,26 @@ func TestResolve(t *testing.T) {
 				t.Errorf("Resolve = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// TestResolveLatestOnly: a changed item (same source_id, later fetch) resolves to
+// the SAME path, so the new version overwrites the old — no revisions (0015).
+func TestResolveLatestOnly(t *testing.T) {
+	var r PathResolver
+	root := filepath.Join(string(filepath.Separator)+"vault", "raw")
+	v1 := ResolveInput{SourceID: "arch-guide", Title: "Arch Guide", FetchedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)}
+	v2 := ResolveInput{SourceID: "arch-guide", Title: "Arch Guide", FetchedAt: time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC)}
+
+	p1, err := r.Resolve(root, "references", "{title}.md", v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := r.Resolve(root, "references", "{title}.md", v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1 != p2 {
+		t.Errorf("latest-only: want same path for both versions, got %q and %q", p1, p2)
 	}
 }

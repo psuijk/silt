@@ -20,9 +20,11 @@ store.
   _is_ the `raw/` file — there is no `derived/` layer. **Transform is deterministic
   and non-interpretive: it never summarizes or interprets.** Interpretation happens
   once, at ingestion (`raw/` → `wiki/`), never in silt (0007).
-- **Raw is immutable and append-only.** An edited doc writes a new revision; never
-  mutate an existing one. Pre-transform bytes may be kept as an optional engine-side
-  **source cache** (re-transform/audit only, never detection).
+- **`raw/` is latest-only (0015).** One file + one index row per (project,
+  source_id); a changed item **overwrites** its file (atomic) and updates its row —
+  no revisions or history. Cross-source path collisions are still an error.
+  Pre-transform bytes may be kept as an optional engine-side **source cache**
+  (re-transform/audit only, never detection).
 - **`Store` and `blobs` are constructor-injected providers; config lives in `Store`.**
   Never call `os.ReadFile`/`os.WriteFile` for blob content directly — it goes through
   `blobs`. The engine owns one central DB behind `Store` (registry + source config +
@@ -77,7 +79,7 @@ build task:
   `docs/architecture.md`
 - Why a given decision was made (and why some things were deliberately _not_
   built) → `docs/decisions/` (the topology, raw/transform model, UI/API, and
-  consumption protocol are ADRs 0006–0014)
+  consumption protocol are ADRs 0006–0015)
 
 ## Conventions
 

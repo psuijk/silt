@@ -6,9 +6,9 @@ package api
 
 import "time"
 
-// Seq is a monotonic index sequence assigned to each RawArtifact as it is
-// indexed (backed by the SQLite rowid). The ingestion watermark is a Seq:
-// "pending" = artifacts whose Seq is greater than the last-ingested Seq (0011).
+// Seq is a monotonic sequence bumped on every write to a RawArtifact — a new item
+// or a content update (0015). The ingestion watermark is a Seq: "pending" =
+// artifacts whose Seq is greater than the last-ingested Seq (0011).
 type Seq int64
 
 // RawContent is what a Connector.Pull yields for one source item: the native
@@ -24,18 +24,18 @@ type RawContent struct {
 	Metadata   map[string]string // connector-specific extras, exposed to layout as {meta.<key>}
 }
 
-// RawArtifact is one immutable, indexed ingestion-input file — the row that
-// points at a file under a vault's raw/. When a source transforms, that file is
-// the transform output; otherwise it is the fetched bytes. Append-only: an edited
-// doc writes a new Revision, never mutates an existing one (§3).
+// RawArtifact is the indexed CURRENT ingestion-input file for one source item —
+// the row pointing at a file under a vault's raw/. When a source transforms, that
+// file is the transform output; otherwise the fetched bytes. Latest-only: a changed
+// item overwrites its file and updates this row — one row per (ProjectID, SourceID),
+// no revisions or history (0015).
 type RawArtifact struct {
-	Seq         Seq        // monotonic index sequence / identity (0011)
+	Seq         Seq        // monotonic write sequence; bumped on each update (0011/0015)
 	ProjectID   string     // owning project/vault id (Vault.ID)
 	SourceKey   string     // which source owns this artifact
 	SourceType  string     // the source's connector type
-	SourceID    string     // item id within the source
-	Revision    int        // monotonic per SourceID; a changed item = a new revision
-	FetchedAt   time.Time  // when silt pulled it
+	SourceID    string     // item id within the source (unique per project)
+	FetchedAt   time.Time  // when silt last pulled it
 	OccurredAt  *time.Time // semantic timestamp, if any
 	NativeMIME  string     // mime of the source (pre-transform) bytes
 	ContentHash string     // hash of the SOURCE (pre-transform) bytes — the detection key (0007)
@@ -65,5 +65,4 @@ type ArtifactRef struct {
 	Title      string     // optional
 	OccurredAt *time.Time // optional
 	FetchedAt  time.Time
-	Revision   int
 }

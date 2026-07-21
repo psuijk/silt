@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -15,7 +14,6 @@ import (
 // ResolveInput is the per-artifact data a layout template may reference (§6.2).
 type ResolveInput struct {
 	SourceID   string
-	Revision   int
 	Ext        string     // extension without the dot (e.g. "md", "vtt")
 	OccurredAt *time.Time // semantic timestamp, if any
 	FetchedAt  time.Time
@@ -23,9 +21,8 @@ type ResolveInput struct {
 	Metadata   map[string]string
 }
 
-// DefaultLayout is used when neither source nor folder sets a layout (§6.2). It is
-// immutability-safe: {revision} means a new revision gets its own path.
-const DefaultLayout = "{source_id}/{revision}.{ext}"
+// DefaultLayout is used when neither source nor folder sets a layout (§6.2).
+const DefaultLayout = "{source_id}.{ext}"
 
 // PathResolver expands a layout template into a path for one artifact, confined
 // under a vault's raw/ root (§6.2). It is pure — no filesystem access. Directory
@@ -38,10 +35,9 @@ var (
 )
 
 // Resolve expands layout for one artifact under rawRoot/dest and returns the
-// absolute path. layout == "" uses DefaultLayout. For revision > 1, if the layout
-// does not encode {revision}, ".r{n}" is inserted before the extension so a new
-// revision never lands on an earlier one's path (immutability, §6.2). The result
-// is guaranteed to stay under rawRoot.
+// absolute path. layout == "" uses DefaultLayout. The result is guaranteed to stay
+// under rawRoot. Latest-only: a changed item resolves to the SAME path and
+// overwrites it (0015).
 func (PathResolver) Resolve(rawRoot, dest, layout string, in ResolveInput) (string, error) {
 	if layout == "" {
 		layout = DefaultLayout
@@ -57,12 +53,6 @@ func (PathResolver) Resolve(rawRoot, dest, layout string, in ResolveInput) (stri
 	})
 	if expandErr != nil {
 		return "", expandErr
-	}
-
-	// Immutability: revision >1 without {revision} in the template gets a .r{n}
-	// suffix, so it can never overwrite revision 1's clean path.
-	if in.Revision > 1 && !strings.Contains(layout, "{revision}") {
-		expanded = insertRevisionSuffix(expanded, in.Revision)
 	}
 
 	cleanDest, err := sanitizeSegment(dest)
@@ -81,8 +71,6 @@ func expandToken(name string, in ResolveInput) (string, error) {
 	switch {
 	case name == "source_id":
 		return sanitizeSegment(in.SourceID)
-	case name == "revision":
-		return strconv.Itoa(in.Revision), nil
 	case name == "ext":
 		return strings.TrimPrefix(in.Ext, "."), nil
 	case name == "title":
@@ -111,11 +99,6 @@ func formatDate(in ResolveInput, layout string) string {
 func slugify(s string) string {
 	s = slugRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(s)), "-")
 	return strings.Trim(s, "-")
-}
-
-func insertRevisionSuffix(path string, rev int) string {
-	ext := filepath.Ext(path) // ".md", or "" if none — only the final element
-	return fmt.Sprintf("%s.r%d%s", strings.TrimSuffix(path, ext), rev, ext)
 }
 
 // sanitizeSegment rejects absolute paths and any ".." element; slashes are allowed

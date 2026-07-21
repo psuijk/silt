@@ -15,8 +15,8 @@
 ## 1. What we're building
 
 An engine that, per consulting project, pulls raw source material (Read.ai
-transcripts, Jira issues, Google Docs, …), stores each item as its own immutable
-file in an organized `raw/` tree — optionally running a **deterministic,
+transcripts, Jira issues, Google Docs, …), stores each item as its own file in an
+organized `raw/` tree (latest-only, §6.2/0015) — optionally running a **deterministic,
 non-interpretive** transform on the way in when an item needs it (format
 conversion / OCR to make it readable, or redaction) — and writes a manifest that
 **points the coding agent at what's new/changed**. The agent then opens those files
@@ -113,15 +113,16 @@ storage-agnostic.
 - **`Vault`** (registry entry) — a registered vault: `ID`, `Location` (the path the
   engine writes `raw/` into and reads from), plus its source config. The engine's
   registry of these replaces `workspace.yml` (0006).
-- **`RawArtifact`** — one immutable **ingestion-input** file (the `raw/` file: the
-  transform output when a source transforms, else the fetched file itself).
-  `SourceKey` (which source owns it), `SourceType`, `SourceID`, `Revision`
-  (monotonic per `SourceID`), `Seq` (monotonic index sequence — the ingestion
-  watermark key, §6.1 / 0011), `FetchedAt`, `OccurredAt?` (semantic timestamp for
-  date-based sources), `NativeMIME`, `ContentHash` (hash of the **source
-  (pre-transform) bytes** — the detection key; for a non-transformed source, the
-  file itself), `PayloadPath` (the `raw/` file on disk), `Metadata`. **Immutable &
-  append-only** — an edited doc writes a _new_ revision, never mutates one.
+- **`RawArtifact`** — the indexed **current** ingestion-input file for one source
+  item (the `raw/` file: the transform output when a source transforms, else the
+  fetched file itself). `SourceKey`, `SourceType`, `SourceID`, `Seq` (monotonic
+  write sequence, bumped on each update — the ingestion watermark key, §6.1 /
+  0011/0015), `FetchedAt`, `OccurredAt?` (semantic timestamp for date-based
+  sources), `NativeMIME`, `ContentHash` (hash of the **source (pre-transform)
+  bytes** — the detection key; for a non-transformed source, the file itself),
+  `PayloadPath` (the `raw/` file on disk), `Metadata`. **Latest-only** — one row per
+  `(project, SourceID)`; a changed item overwrites its file and updates this row, no
+  revisions (0015).
 - **`SourceCache`** (optional) — the retained **pre-transform** source bytes for a
   transformed artifact, kept **engine-side** for re-transform-without-re-fetch and
   audit (retention policy, §6.2). Ties to its `RawArtifact` plus `Transformer` and
@@ -129,9 +130,9 @@ storage-agnostic.
   `RawArtifact.ContentHash`); there is no downstream `derived/` layer (0007).
 - **`ArtifactRef`** — what the payload is built from: `SourceKey`, `SourceType`,
   `Path` (the `raw/` file — the manifest always points here), `Title?`,
-  `OccurredAt?`, `FetchedAt`, `Revision`. **Metadata + pointer only — never the
-  file body.** This is the whole reason the payload can be a manifest: it's
-  assembled from index rows, not content.
+  `OccurredAt?`, `FetchedAt`. **Metadata + pointer only — never the file body.**
+  This is the whole reason the payload can be a manifest: it's assembled from index
+  rows, not content.
 - **`Existing`** (interface, §4.1) — a read-only view the engine hands a
   connector over _its own_ already-indexed artifacts, so the connector can
   decide what's new: `Latest() (time.Time, bool)`, `HasHash(h) bool`,
@@ -296,8 +297,7 @@ type Store interface {
     CursorFor(project, sourceKey string) (Cursor, error)   // opaque; only token connectors use it
     SaveCursor(project, sourceKey, token string) error
     // artifact index (files live on disk; rows point to them)
-    NextRevision(project, sourceID string) (int, error)
-    PutRawArtifact(a RawArtifact) error
+    PutRawArtifact(a RawArtifact) error                    // UPSERT by (project, source_id); latest-only (0015)
     PutSourceCache(c SourceCache) error                    // OPTIONAL pre-transform cache (0007)
     ArtifactsForWindow(project string, w Window) ([]ArtifactRef, error)  // pointers, not bodies; since_last_ingestion uses the watermark
     // run history + ingestion watermark (0011)
@@ -328,7 +328,7 @@ A contract in its own right (every external transformer depends on it; harder to
 change than in-process code).
 
 - **Content** → child **stdin** (raw file's native bytes/text).
-- **Metadata** → **flags/env**: `--source-type --source-id --revision --mime --raw-path`.
+- **Metadata** → **flags/env**: `--source-type --source-id --mime --raw-path`.
 - **Result** → **stdout** (markdown).
 - **Diagnostics** → **stderr** (captured into `RunReport`).
 - **Exit code** → `0` success; non-zero fails **that item only** (§4.2).
@@ -376,10 +376,9 @@ Rough schema (SQLite):
 project(id, location, config_json, created_at)     -- the vault registry (replaces workspace.yml)
 cursor(project, source_key, token, updated_at,
        PRIMARY KEY(project, source_key))          -- ONLY token connectors write here
-raw_artifact(id INTEGER PRIMARY KEY,               -- id doubles as the monotonic Seq (0011)
-             project, source_key, source_type, source_id, revision,
-             fetched_at, occurred_at, mime, content_hash, payload_path, metadata_json,
-             UNIQUE(project, source_id, revision))
+raw_artifact(id INTEGER PRIMARY KEY, project, source_key, source_type, source_id,
+             seq, fetched_at, occurred_at, mime, content_hash, payload_path, metadata_json,
+             UNIQUE(project, source_id))         -- latest-only: one row per item; seq bumped on write (0011/0015)
 source_cache(raw_artifact_id, transformer, path, created_at)  -- OPTIONAL pre-transform cache (re-transform/audit)
 ingest_watermark(project, seq, updated_at, PRIMARY KEY(project))  -- last-ingested Seq (0011); advanced on ACK
 run(id, project, trigger, started_at, finished_at, status, report_json)
@@ -388,8 +387,8 @@ job(id, project, source_key NULL, event_id NULL UNIQUE, status, enqueued_at,
 ```
 
 `source_key` on `raw_artifact` is what lets several sources share one folder and
-stay disentangled (§6.2); `id` doubles as the monotonic ingestion sequence that
-`ingest_watermark.seq` points into (0011). Go specifics: `database/sql` +
+stay disentangled (§6.2); `seq` is an explicit monotonic column bumped on every
+write (insert or content update) that `ingest_watermark.seq` points into (0011/0015). Go specifics: `database/sql` +
 **`modernc.org/sqlite`** (pure-Go, **no cgo** — preserves the static binary),
 **`sqlc`** for type-safe queries, **`goose`** (or embedded SQL) for migrations.
 The `.db` lives with the app install; migrations run on startup.
@@ -440,7 +439,7 @@ references: # the folder IS the block heading
   sources: […]
 ```
 
-Omitting `layout` defaults to `{source_id}/{revision}.{ext}` (immutability-safe).
+Omitting `layout` defaults to `{source_id}.{ext}` (latest-only, 0015).
 The parser folds this grouped form into a flat list of resolved sources — each
 carrying its resolved `(dest, layout)` — so everything downstream (`SourceConfig`,
 the pipeline, the resolver) is unchanged; grouping is purely an authoring/parse
@@ -459,22 +458,21 @@ references:
     legal: # → raw/references/legal/
       sources: [{ type: gdoc, key: msa, … }]
     technical:
-      layout: "{source_id}/{revision}.{ext}" # overrides inherited
+      layout: "{date:2006}/{source_id}.{ext}" # overrides inherited
       sources: [{ type: local, key: specs, … }]
 ```
 
 The **`PathResolver`** expands the template per artifact, governed by:
 
-- **Explicit vocabulary** (not arbitrary): `{source_id}`, `{revision}`, `{ext}`,
+- **Explicit vocabulary** (not arbitrary): `{source_id}`, `{ext}`,
   `{date:<go-layout>}`, `{title}` (slugified), `{meta.<key>}`.
 - **Dates are semantic, not fetch-time.** `{date}` uses the artifact's
   `OccurredAt` (meeting date) where present, else `FetchedAt`.
 - **Dynamic folder creation is free** — `os.MkdirAll` on the resolved parent.
-- **Immutability preserved under any template.** Revision 1 uses the clean path;
-  revision >1 auto-inserts `.r{n}` before the extension if the template doesn't
-  encode `{revision}`. Never silently overwrites a file whose hash differs —
-  differing-content collision is an error. (Single-fetch meetings stay clean;
-  the ongoing-edited doc under change-token stays safe.)
+- **Latest-only (0015).** Each source item resolves to one stable path; a changed
+  item overwrites it (atomic temp+rename). A **cross-source** collision — two
+  sources resolving to the same path — is an error; a same-source overwrite is the
+  expected update.
 - **Path-traversal confined.** `dest` and every expanded segment are sanitized:
   reject `..`/absolute paths, slugify metadata, assert every path stays under
   the vault's `raw/`.
@@ -592,15 +590,14 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
             if err != nil: report.Fail(source, err); continue    // source-level isolation; run continues
             if dryRun: report.Plan(source, news); continue
             for item in news:                    // ITEM pipeline = FIXED stages (recognized, not pluggable, §8.2)
-                rev     := store.NextRevision(project, item.SourceID)
                 content := item                                  // fetched (pre-transform) bytes
                 if t := transformFor(source, fctx); t != nil:    // source transform, else folder default (fctx)
-                    if retain(source, fctx): cacheFetched(source, item, rev)  // cache pre-transform bytes FIRST (§6.2/0007)
+                    if retain(source, fctx): cacheFetched(source, item)       // cache pre-transform bytes FIRST (§6.2/0007)
                     content, err = resolveTransformer(t).Apply(ctx, item)     // built-in OR Exec — deterministic (0007)
                     if err != nil: report.FailItem(source, item, err); continue  // no raw/ written; fetched cached; item-level isolation
-                path := resolver.Resolve(project, "raw", source.Resolved, item, rev)   // §6.2
-                writeFile(path, content)                          // content = transform output, else fetched bytes
-                store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // content_hash = SOURCE bytes (0007)
+                path := resolver.Resolve(project, "raw", source.Resolved, item)   // §6.2 (one stable path per item)
+                writeFile(path, content)                          // atomic overwrite; content = transform output, else fetched bytes
+                store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // UPSERT (project, source_id); bumps Seq (0015)
             if cursor.Changed(): store.SaveCursor(project, source.Key, cursor.Get())  // token connectors only
             report.Ok(source, len(news))
         folder.finalize(fctx)                    // FOLDER finalize — reserved: retention prune vs complete new state (no-op v1)
@@ -693,8 +690,8 @@ event payload is a _hint_ (could let a connector fetch directly), not a
 requirement — so pull and push share 100% of the ingestion path.
 
 **Idempotency is free by construction.** Webhooks retry/duplicate, but
-append-only raw + index-derived detection mean a double-fire yields no duplicate
-artifact; `UNIQUE(event_id)` on enqueue is the cheap first line.
+latest-only raw + index-derived detection mean a double-fire re-pulls, matches the
+current hash, and is a no-op; `UNIQUE(event_id)` on enqueue is the cheap first line.
 
 **One store per deployment.** Local (CLI + UI + local `serve`) share one SQLite; a
 cloud deployment has its own store. When cloud, the manual trigger is `POST
@@ -880,14 +877,14 @@ SQLite; **`ManifestWriter` emits pointers, never bodies** (golden-file the
 payload and assert no file content leaks in); **exec transformer** against tiny
 fixture programs (echo / non-zero / hang) for success, item-level failure
 isolation, stderr capture, timeout kill; **`PathResolver`** (template expansion,
-semantic-date selection, `..`/absolute rejection, slugification, immutability:
-revision >1 never overwrites revision 1, differing-hash collision errors);
-deterministic file storage (revisions increment, raw never mutated); `Engine.Run`
+semantic-date selection, `..`/absolute rejection, slugification, latest-only (a
+changed item resolves to the same path), cross-source collision errors);
+deterministic file storage (a changed item overwrites in place, upsert); `Engine.Run`
 with fakes + a temp vault and DB asserting `RunReport` counts and that a `Pull`
 failure fails only its source while a transform failure fails only its item;
 **config-write** (add/remove source round-trips through the `config` provider);
-**ingestion watermark** (pending = `seq > watermark`; `ack` advances it; a re-fetched
-revision reappears as pending, 0011); **Connect + MCP handlers** exercised over
+**ingestion watermark** (pending = `seq > watermark`; `ack` advances it; a changed
+item reappears as pending after its Seq bumps, 0011/0015); **Connect + MCP handlers** exercised over
 engine fakes; **webhooks**: signature rejection, enqueue idempotency (duplicate
 `event_id`), worker claims-and-runs.
 
@@ -924,7 +921,7 @@ context/memory/session store. Storing session or conversational context is
 explicitly out of scope. It's noted here only as evidence the model is aimed
 right: if it ever came, a session log is _just another source_ landing in
 `raw/sessions/` (a `local`-style source), and everything silt already does —
-immutable revisions, index, "what's new," manifest — would apply unchanged. That
+latest-only storage, index, "what's new," manifest — would apply unchanged. That
 it reduces to "point another source at a folder" is the tell; it needs no new
 subsystem, so it stays deferred without risk.
 
