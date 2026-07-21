@@ -819,7 +819,7 @@ vault is a git repo — the engine does not colocate with vaults (§2). Guidance
   many-sources-per-folder keyed by `source_key`.**
 - **M3 — Connect API + config-write.** `silt serve` hosting the Connect API (0010):
   read/query (list vaults/sources/artifacts, `status`), **config-write** (add/remove
-  a source — the `config` provider's write half), trigger. **The UI's backend;
+  a source via the engine API → `Store`, 0013), trigger. **The UI's backend;
   proves the engine API surface.**
 - **M4 — Local UI (native shell).** `apps/web` + `apps/desktop` (native shell over
   `silt serve`, 0009): add sources, trigger updates, view materialized status.
@@ -835,7 +835,7 @@ vault is a git repo — the engine does not colocate with vaults (§2). Guidance
   (deadlock-free streaming, ctx timeout + process-group kill, stderr capture,
   **item-level failure isolation**). Prove with a real Python transformer.
 - **M8 — Polish + first release.** `plan` dry-run detection, richer `status` (incl.
-  ingestion watermark), `RunReport` rendering, tests, first tagged engine release +
+  ingestion watermark), `RunReport` rendering, tests, first tagged release +
   `apps` packaging.
 - **M9 — Webhooks + async worker.** `serve` webhook path: `/webhooks/readai`,
   signature verify, `job` queue + worker, event→source mapping, idempotency;
@@ -883,7 +883,7 @@ changed item resolves to the same path), cross-source collision errors);
 deterministic file storage (a changed item overwrites in place, upsert); `Engine.Run`
 with fakes + a temp vault and DB asserting `RunReport` counts and that a `Pull`
 failure fails only its source while a transform failure fails only its item;
-**config-write** (add/remove source round-trips through the `config` provider);
+**config-write** (add/remove source round-trips through `Store`, 0013);
 **ingestion watermark** (pending = `seq > watermark`; `ack` advances it; a changed
 item reappears as pending after its Seq bumps, 0011/0015); **Connect + MCP handlers** exercised over
 engine fakes; **webhooks**: signature rejection, enqueue idempotency (duplicate
