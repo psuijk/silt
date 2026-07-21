@@ -391,8 +391,9 @@ job(id, project, source_key NULL, event_id NULL UNIQUE, status, enqueued_at,
 stay disentangled (§6.2); `seq` is an explicit monotonic column bumped on every
 write (insert or content update) that `ingest_watermark.seq` points into (0011/0015). Go specifics: `database/sql` +
 **`modernc.org/sqlite`** (pure-Go, **no cgo** — preserves the static binary),
-**`sqlc`** for type-safe queries, **`goose`** (or embedded SQL) for migrations.
-The `.db` lives with the app install; migrations run on startup.
+**hand-written queries** (no `sqlc` for now), and **`goose`** as a library with
+embedded migration files. The `.db` lives with the app install; migrations run on
+startup.
 
 ### 6.2 Filesystem layout & path resolution
 
