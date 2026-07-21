@@ -29,6 +29,7 @@ CREATE TABLE raw_artifact (
     mime          TEXT NOT NULL DEFAULT '',
     content_hash  TEXT NOT NULL,              -- hash of the SOURCE (pre-transform) bytes (0007)
     payload_path  TEXT NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',   -- optional human label (ArtifactRef.Title)
     metadata_json TEXT NOT NULL DEFAULT '',
     UNIQUE (project, source_key, source_id)   -- latest-only: one row per item (0015)
 );
