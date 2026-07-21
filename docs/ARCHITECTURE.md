@@ -508,45 +508,48 @@ call sites never change.
 Declarative — which connectors feed which folders, with what params, how the
 payload is composed, and (optional) push addressing. This is the **import/export
 form** of the engine-owned config (0006/0013); its live home is `Store`.
-**Grouped by destination** (§6.2):
-the top level of `raw:` is the `raw/` tree itself, folder-level settings sit once
-on each block, and each source is one tight line carrying only what's unique to
-it. Sources may sit directly under `raw:` (landing at `raw/`) as well as inside
-folders — a vault with no subfolders is just root-level sources. **No
+**Grouped by destination** (§6.2): `raw:` is the root of the `raw/` tree — itself a
+block (`layout?` / `sources?` / `folders?`), with subfolders nested under `folders:`
+at **every** level (one consistent rule, 0012). Folder-level settings sit once on a
+block; each source is one tight line carrying only what's unique to it. Sources may
+sit directly under `raw:` (landing at `raw/`) as well as inside folders — a vault
+with no subfolders is just root-level `sources:`. **No
 `state_strategy`** (detection is the connector's own concern, §4.3) and
 **no per-source `dest`** (the block you're under is the destination).
 
 ```yaml
 project: client-a
 
-raw:
-  transcripts: # → raw/transcripts/
-    layout: "{date:2006-01}/{source_id}.{ext}" # folder-level: stated once
-    sources:
-      - {
-          type: readai,
-          key: acme-calls,
-          config: { workspace: acme },
-          triggers:
-            { webhook: { provider: readai, match: { workspace: acme } } },
-        }
+raw: # the raw/ ROOT block: layout? / sources? / folders? (same shape at every level)
+  sources: # OPTIONAL — sources that land directly at raw/ (no subfolder)
+    - { type: local, key: readme, config: { glob: "README.md" } }
+  folders:
+    transcripts: # → raw/transcripts/
+      layout: "{date:2006-01}/{source_id}.{ext}" # stated once for this folder
+      sources:
+        - {
+            type: readai,
+            key: acme-calls,
+            config: { workspace: acme },
+            triggers: { webhook: { provider: readai, match: { workspace: acme } } },
+          }
 
-  tickets: # → raw/tickets/  (default layout)
-    sources:
-      - {
-          type: jira,
-          key: abc-board,
-          config: { jql: "project = ABC AND updated >= -30d" },
-        }
+    tickets: # → raw/tickets/  (no layout → default {source_id}.{ext})
+      sources:
+        - { type: jira, key: abc-board, config: { jql: "project = ABC AND updated >= -30d" } }
 
-  references: # → raw/references/  (mixed folder)
-    layout: "{title}.md" # folder-level: stated once
-    sources:
-      - { type: gdoc, key: arch-guide, config: { doc_id: 1AbC... } } # token
-      - { type: gdoc, key: security-standards, config: { doc_id: 9XyZ... } } # token
-      - { type: local, key: hand-notes, config: {
-              glob: "inbox/*.md",
-            }, transform: { exec: ["python", "transformers/redact_client.py"], timeout: 30s } } # hash
+    references: # → raw/references/  (MIXED types → use {ext}, never a hardcoded extension)
+      layout: "{title}.{ext}"
+      sources:
+        - { type: gdoc, key: arch-guide, config: { doc_id: 1AbC... } }
+        - { type: gdoc, key: security-standards, config: { doc_id: 9XyZ... } }
+        - { type: local, key: hand-notes, config: { glob: "inbox/*.md" },
+            transform: { exec: ["python", "transformers/redact_client.py"], timeout: 30s } }
+        - { type: local, key: legal-pdfs, config: { glob: "legal/*.pdf" } } # a PDF here keeps .pdf via {ext}
+      folders:
+        legal: # → raw/references/legal/  (inherits layout "{title}.{ext}")
+          sources:
+            - { type: gdoc, key: msa, config: { doc_id: 7Def... } }
 
 schedule: "0 7 * * 1-5" # OPTIONAL cron for passive freshness (§9)
 
@@ -737,6 +740,7 @@ silt/                        # the silt app — one Go module (0014)
 │   │                        #   Blobs, Existing, Cursor) + Registry + domain structs
 │   ├── core/                # engine.go (Engine, Run), registry wiring, pathresolver.go (§6.2), exec.go (§5)
 │   ├── store/               # sqlite/ (modernc driver, sqlc queries, migrations); Store impl
+│   ├── config/              # project.yml parse/serialize — import/export of the Store config (0006/0016)
 │   ├── blobs/               # blobs provider (local-disk default; §6.3)
 │   ├── connectors/          # readai (date), jira (date), gdoc (token), local (hash)
 │   ├── transformers/        # docx_to_md, pdf_ocr_to_md, redact (built-ins)

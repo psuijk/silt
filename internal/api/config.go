@@ -28,10 +28,26 @@ type ProjectConfig struct {
 // directly under this folder — so a vault with no subfolders is just the root's
 // Sources with empty Folders. (Folder-level transform/retention defaults: M6.)
 type FolderConfig struct {
-	Name    string         // path segment (e.g. "references"); empty for the raw/ root; joins with ancestors
-	Layout  string         // optional path template; inherited by nested folders
-	Sources []SourceConfig // sources that land in this folder
-	Folders []FolderConfig // nested subfolders (0012)
+	Name         string         // path segment (e.g. "references"); empty for the raw/ root; joins with ancestors
+	NameTemplate string         // this folder's `layout:` (optional); inherited by nested folders (0012/0016)
+	Sources      []SourceConfig // sources that land in this folder (Dest/NameTemplate already resolved)
+	Folders      []FolderConfig // nested subfolders (0012)
+}
+
+// Sources flattens every source out of the raw/ folder tree, in depth-first order,
+// each with its Dest and NameTemplate already resolved. The run loop and status use
+// this flat view; the tree itself is kept for the folder lifecycle seam (0005/0016).
+func (p ProjectConfig) Sources() []SourceConfig {
+	var out []SourceConfig
+	var walk func(FolderConfig)
+	walk = func(f FolderConfig) {
+		out = append(out, f.Sources...)
+		for _, sub := range f.Folders {
+			walk(sub)
+		}
+	}
+	walk(p.Raw)
+	return out
 }
 
 // SourceConfig is one source as the parser resolves it. It spans a few domains:
