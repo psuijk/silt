@@ -27,14 +27,14 @@ type RawContent struct {
 // RawArtifact is the indexed CURRENT ingestion-input file for one source item —
 // the row pointing at a file under a vault's raw/. When a source transforms, that
 // file is the transform output; otherwise the fetched bytes. Latest-only: a changed
-// item overwrites its file and updates this row — one row per (ProjectID, SourceID),
-// no revisions or history (0015).
+// item overwrites its file and updates this row — one row per
+// (ProjectID, SourceKey, SourceID), no revisions or history (0015).
 type RawArtifact struct {
 	Seq         Seq        // monotonic write sequence; bumped on each update (0011/0015)
 	ProjectID   string     // owning project/vault id (Vault.ID)
 	SourceKey   string     // which source owns this artifact
 	SourceType  string     // the source's connector type
-	SourceID    string     // item id within the source (unique per project)
+	SourceID    string     // the source's NATIVE item id (gdoc doc_id, Jira key, meeting id); unique within its SourceKey
 	FetchedAt   time.Time  // when silt last pulled it
 	OccurredAt  *time.Time // semantic timestamp, if any
 	NativeMIME  string     // mime of the source (pre-transform) bytes

@@ -121,8 +121,9 @@ storage-agnostic.
   sources), `NativeMIME`, `ContentHash` (hash of the **source (pre-transform)
   bytes** — the detection key; for a non-transformed source, the file itself),
   `PayloadPath` (the `raw/` file on disk), `Metadata`. **Latest-only** — one row per
-  `(project, SourceID)`; a changed item overwrites its file and updates this row, no
-  revisions (0015).
+  `(project, SourceKey, SourceID)` — `SourceID` is the source's native id, unique
+  only within its `SourceKey`; a changed item overwrites its file and updates this
+  row, no revisions (0015).
 - **`SourceCache`** (optional) — the retained **pre-transform** source bytes for a
   transformed artifact, kept **engine-side** for re-transform-without-re-fetch and
   audit (retention policy, §6.2). Ties to its `RawArtifact` plus `Transformer` and
@@ -297,7 +298,7 @@ type Store interface {
     CursorFor(project, sourceKey string) (Cursor, error)   // opaque; only token connectors use it
     SaveCursor(project, sourceKey, token string) error
     // artifact index (files live on disk; rows point to them)
-    PutRawArtifact(a RawArtifact) error                    // UPSERT by (project, source_id); latest-only (0015)
+    PutRawArtifact(a RawArtifact) error                    // UPSERT by (project, source_key, source_id); latest-only (0015)
     PutSourceCache(c SourceCache) error                    // OPTIONAL pre-transform cache (0007)
     ArtifactsForWindow(project string, w Window) ([]ArtifactRef, error)  // pointers, not bodies; since_last_ingestion uses the watermark
     // run history + ingestion watermark (0011)
@@ -378,7 +379,7 @@ cursor(project, source_key, token, updated_at,
        PRIMARY KEY(project, source_key))          -- ONLY token connectors write here
 raw_artifact(id INTEGER PRIMARY KEY, project, source_key, source_type, source_id,
              seq, fetched_at, occurred_at, mime, content_hash, payload_path, metadata_json,
-             UNIQUE(project, source_id))         -- latest-only: one row per item; seq bumped on write (0011/0015)
+             UNIQUE(project, source_key, source_id))  -- latest-only: one row per item; seq bumped on write (0011/0015)
 source_cache(raw_artifact_id, transformer, path, created_at)  -- OPTIONAL pre-transform cache (re-transform/audit)
 ingest_watermark(project, seq, updated_at, PRIMARY KEY(project))  -- last-ingested Seq (0011); advanced on ACK
 run(id, project, trigger, started_at, finished_at, status, report_json)
@@ -597,7 +598,7 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
                     if err != nil: report.FailItem(source, item, err); continue  // no raw/ written; fetched cached; item-level isolation
                 path := resolver.Resolve(project, "raw", source.Resolved, item)   // §6.2 (one stable path per item)
                 writeFile(path, content)                          // atomic overwrite; content = transform output, else fetched bytes
-                store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // UPSERT (project, source_id); bumps Seq (0015)
+                store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // UPSERT (project, source_key, source_id); bumps Seq (0015)
             if cursor.Changed(): store.SaveCursor(project, source.Key, cursor.Get())  // token connectors only
             report.Ok(source, len(news))
         folder.finalize(fctx)                    // FOLDER finalize — reserved: retention prune vs complete new state (no-op v1)

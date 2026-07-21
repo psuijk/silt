@@ -19,7 +19,7 @@ type Store interface {
 	SaveCursor(project, sourceKey, token string) error
 
 	// artifact index — files live on disk via Blobs; rows point at them
-	PutRawArtifact(a RawArtifact) error // UPSERT keyed by (project, source_id); latest-only, bumps Seq (0015)
+	PutRawArtifact(a RawArtifact) error // UPSERT keyed by (project, source_key, source_id); latest-only, bumps Seq (0015)
 	PutSourceCache(c SourceCache) error // OPTIONAL pre-transform cache (0007)
 	ArtifactsForWindow(project string, w Window) ([]ArtifactRef, error)
 

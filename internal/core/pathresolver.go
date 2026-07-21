@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -110,11 +111,9 @@ func sanitizeSegment(s string) (string, error) {
 	if filepath.IsAbs(s) {
 		return "", fmt.Errorf("core: absolute path in path segment %q", s)
 	}
-	for _, part := range strings.Split(filepath.ToSlash(s), "/") {
-		if part == ".." {
+	if slices.Contains(strings.Split(filepath.ToSlash(s), "/"), "..") {
 			return "", fmt.Errorf("core: path traversal (\"..\") in path segment %q", s)
 		}
-	}
 	return s, nil
 }
 

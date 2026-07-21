@@ -21,7 +21,8 @@ store.
   and non-interpretive: it never summarizes or interprets.** Interpretation happens
   once, at ingestion (`raw/` → `wiki/`), never in silt (0007).
 - **`raw/` is latest-only (0015).** One file + one index row per (project,
-  source_id); a changed item **overwrites** its file (atomic) and updates its row —
+  source_key, source_id) — `source_id` is the source's native id, unique only within
+  its source; a changed item **overwrites** its file (atomic) and updates its row —
   no revisions or history. Cross-source path collisions are still an error.
   Pre-transform bytes may be kept as an optional engine-side **source cache**
   (re-transform/audit only, never detection).
