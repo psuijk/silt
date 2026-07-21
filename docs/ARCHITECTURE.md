@@ -378,7 +378,7 @@ project(id, location, config_json, created_at)     -- the vault registry (replac
 cursor(project, source_key, token, updated_at,
        PRIMARY KEY(project, source_key))          -- ONLY token connectors write here
 raw_artifact(id INTEGER PRIMARY KEY, project, source_key, source_type, source_id,
-             seq, fetched_at, occurred_at, mime, content_hash, payload_path, metadata_json,
+             seq, fetched_at, occurred_at, mime, content_hash, payload_path, title, metadata_json,
              UNIQUE(project, source_key, source_id))  -- latest-only: one row per item; seq bumped on write (0011/0015)
 source_cache(raw_artifact_id, transformer, path, created_at)  -- OPTIONAL pre-transform cache (re-transform/audit)
 ingest_watermark(project, seq, updated_at, PRIMARY KEY(project))  -- last-ingested Seq (0011); advanced on ACK
