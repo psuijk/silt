@@ -20,10 +20,10 @@ func openTemp(t *testing.T) *Store {
 
 func TestRegisterAndList(t *testing.T) {
 	s := openTemp(t)
-	if err := s.RegisterProject(api.Vault{ID: "b", Location: "/b"}); err != nil {
+	if err := s.RegisterProject(api.Project{ID: "b", VaultPath: "/b"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RegisterProject(api.Vault{ID: "a", Location: "/a"}); err != nil {
+	if err := s.RegisterProject(api.Project{ID: "a", VaultPath: "/a"}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.ListProjects()
@@ -33,24 +33,42 @@ func TestRegisterAndList(t *testing.T) {
 	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" {
 		t.Fatalf("ListProjects = %+v, want a,b sorted", got)
 	}
-	if got[0].Location != "/a" {
+	if got[0].VaultPath != "/a" {
 		t.Errorf("location not round-tripped: %+v", got[0])
+	}
+}
+
+func TestProjectGetter(t *testing.T) {
+	s := openTemp(t)
+	if err := s.RegisterProject(api.Project{ID: "p", VaultPath: "/vaults/p"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.Project("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ID != "p" || p.VaultPath != "/vaults/p" {
+		t.Errorf("Project = %+v, want {p /vaults/p}", p)
+	}
+	// unregistered → error
+	if _, err := s.Project("nope"); err == nil {
+		t.Error("want error for an unregistered id")
 	}
 }
 
 func TestRegisterDuplicate(t *testing.T) {
 	s := openTemp(t)
-	if err := s.RegisterProject(api.Vault{ID: "p", Location: "/p"}); err != nil {
+	if err := s.RegisterProject(api.Project{ID: "p", VaultPath: "/p"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RegisterProject(api.Vault{ID: "p", Location: "/p2"}); err == nil {
+	if err := s.RegisterProject(api.Project{ID: "p", VaultPath: "/p2"}); err == nil {
 		t.Error("want error registering a duplicate id")
 	}
 }
 
 func TestLoadConfigEmptyAndMissing(t *testing.T) {
 	s := openTemp(t)
-	if err := s.RegisterProject(api.Vault{ID: "p", Location: "/p"}); err != nil {
+	if err := s.RegisterProject(api.Project{ID: "p", VaultPath: "/p"}); err != nil {
 		t.Fatal(err)
 	}
 	// freshly registered → empty config carrying the project id
@@ -58,7 +76,7 @@ func TestLoadConfigEmptyAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pc.Project != "p" || len(pc.Sources()) != 0 {
+	if pc.ID != "p" || len(pc.Sources()) != 0 {
 		t.Errorf("empty LoadConfig = %+v", pc)
 	}
 	// unregistered → error
@@ -69,7 +87,7 @@ func TestLoadConfigEmptyAndMissing(t *testing.T) {
 
 func TestSaveConfigUnregistered(t *testing.T) {
 	s := openTemp(t)
-	if err := s.SaveConfig("nope", api.ProjectConfig{Project: "nope"}); err == nil {
+	if err := s.SaveConfig("nope", api.ProjectConfig{ID: "nope"}); err == nil {
 		t.Error("want error saving config for an unregistered project")
 	}
 }
@@ -78,7 +96,7 @@ func TestSaveConfigUnregistered(t *testing.T) {
 // the RawConfig yaml.Node — survive the YAML round-trip through the DB.
 func TestConfigRoundTrip(t *testing.T) {
 	s := openTemp(t)
-	if err := s.RegisterProject(api.Vault{ID: "p1", Location: "/vaults/p1"}); err != nil {
+	if err := s.RegisterProject(api.Project{ID: "p1", VaultPath: "/vaults/p1"}); err != nil {
 		t.Fatal(err)
 	}
 	pc, err := config.Parse([]byte(`
