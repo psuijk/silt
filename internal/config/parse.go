@@ -64,7 +64,7 @@ func Parse(data []byte) (api.ProjectConfig, error) {
 		return api.ProjectConfig{}, err
 	}
 	return api.ProjectConfig{
-		Project:  a.Project,
+		ID:       a.Project,
 		Raw:      root,
 		Output:   api.OutputConfig{Format: a.Output.Format, Window: api.Window(a.Output.Window), Path: a.Output.Path},
 		Schedule: a.Schedule,

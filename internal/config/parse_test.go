@@ -40,8 +40,8 @@ func TestParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pc.Project != "client-a" {
-		t.Errorf("Project = %q", pc.Project)
+	if pc.ID != "client-a" {
+		t.Errorf("ID = %q", pc.ID)
 	}
 	if pc.Output.Window != api.WindowSinceLastIngestion {
 		t.Errorf("Window = %q", pc.Output.Window)

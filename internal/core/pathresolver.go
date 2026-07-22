@@ -27,7 +27,9 @@ const DefaultLayout = "{source_id}.{ext}"
 
 // PathResolver expands a layout template into a path for one artifact, confined
 // under a vault's raw/ root (§6.2). It is pure — no filesystem access. Directory
-// creation and the differing-hash collision check happen at write time.
+// creation happens at write time. Cross-source path collisions are prevented at
+// config-write (source add/edit validation), not detected during a run — the run
+// loop trusts a validated config (see docs/decisions).
 type PathResolver struct{}
 
 var (

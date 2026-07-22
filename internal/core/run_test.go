@@ -1,0 +1,332 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/psuijk/silt/internal/api"
+	"gopkg.in/yaml.v3"
+)
+
+// --- fakes -----------------------------------------------------------------
+
+// fakeStore embeds api.Store (nil) so any method Run does NOT use panics loudly if
+// called — the test only implements the run loop's actual dependencies.
+type fakeStore struct {
+	api.Store
+	cfg       api.ProjectConfig
+	vaultPath string
+	puts      []api.RawArtifact
+	saved     map[string]string // source_key -> cursor token
+	recorded  *api.RunReport
+}
+
+func (f *fakeStore) LoadConfig(string) (api.ProjectConfig, error) { return f.cfg, nil }
+func (f *fakeStore) Project(string) (api.Project, error) {
+	return api.Project{ID: f.cfg.ID, VaultPath: f.vaultPath}, nil
+}
+func (f *fakeStore) ExistingFor(string, string) (api.Existing, error) { return fakeExisting{}, nil }
+func (f *fakeStore) CursorFor(string, string) (api.Cursor, error)     { return &fakeCursor{}, nil }
+func (f *fakeStore) SaveCursor(_, key, tok string) error              { f.saved[key] = tok; return nil }
+func (f *fakeStore) PutRawArtifact(a api.RawArtifact) error           { f.puts = append(f.puts, a); return nil }
+func (f *fakeStore) RecordRun(r api.RunReport) error                  { f.recorded = &r; return nil }
+
+type fakeExisting struct{}
+
+func (fakeExisting) Latest() (time.Time, bool) { return time.Time{}, false }
+func (fakeExisting) HasHash(string) bool       { return false }
+func (fakeExisting) Has(string) bool           { return false }
+
+type fakeCursor struct {
+	cur     string
+	changed bool
+}
+
+func (c *fakeCursor) Get() string { return c.cur }
+func (c *fakeCursor) Set(t string) {
+	if t != c.cur {
+		c.cur, c.changed = t, true
+	}
+}
+func (c *fakeCursor) Changed() bool { return c.changed }
+
+type fakeBlobs struct{ files map[string][]byte }
+
+func (b *fakeBlobs) Write(p string, d []byte) error { b.files[p] = d; return nil }
+func (b *fakeBlobs) Read(p string) ([]byte, error)  { return b.files[p], nil }
+
+type fakeConn struct {
+	typ    string
+	items  []api.RawContent
+	err    error
+	onPull func(api.Cursor) // optional: stage a cursor token during Pull
+}
+
+func (c fakeConn) Type() string                       { return c.typ }
+func (c fakeConn) ParseConfig(yaml.Node) (any, error) { return nil, nil }
+func (c fakeConn) Pull(_ context.Context, _ api.SourceConfig, _ api.Existing, cur api.Cursor) ([]api.RawContent, error) {
+	if c.onPull != nil {
+		c.onPull(cur)
+	}
+	return c.items, c.err
+}
+
+type fakeTransformer struct {
+	name string
+	fn   func(api.RawContent) (api.RawContent, error)
+}
+
+func (t fakeTransformer) Name() string { return t.name }
+func (t fakeTransformer) Apply(_ context.Context, in api.RawContent) (api.RawContent, error) {
+	return t.fn(in)
+}
+
+type recSink struct {
+	started  []string
+	finished []api.SourceReport
+}
+
+func (s *recSink) SourceStarted(k string)             { s.started = append(s.started, k) }
+func (s *recSink) SourceFinished(sr api.SourceReport) { s.finished = append(s.finished, sr) }
+
+// --- harness ---------------------------------------------------------------
+
+func newEngine(store api.Store, blobs api.Blobs, conns []api.Connector, trs []api.Transformer) *Engine {
+	cr := api.NewRegistry[api.Connector]()
+	for _, c := range conns {
+		cr.Register(c.Type(), c)
+	}
+	tr := api.NewRegistry[api.Transformer]()
+	for _, t := range trs {
+		tr.Register(t.Name(), t)
+	}
+	return NewEngine(store, blobs, cr, tr)
+}
+
+// oneSourceCfg is a project with a single source landing in raw/refs/{source_id}.{ext}.
+func oneSourceCfg(transform *api.TransformConfig) api.ProjectConfig {
+	return api.ProjectConfig{
+		ID: "p",
+		Raw: api.FolderConfig{
+			Sources: []api.SourceConfig{{
+				Key: "s1", Type: "fake", Dest: "refs", NameTemplate: "{source_id}.{ext}", Transform: transform,
+			}},
+		},
+	}
+}
+
+func newFakes(cfg api.ProjectConfig) (*fakeStore, *fakeBlobs) {
+	return &fakeStore{cfg: cfg, vaultPath: "/vault", saved: map[string]string{}},
+		&fakeBlobs{files: map[string][]byte{}}
+}
+
+// --- tests -----------------------------------------------------------------
+
+func TestRunHappyPathNoTransform(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(nil))
+	conn := fakeConn{typ: "fake", items: []api.RawContent{
+		{SourceID: "a", Ext: "md", MIME: "text/markdown", Bytes: []byte("A")},
+		{SourceID: "b", Ext: "md", MIME: "text/markdown", Bytes: []byte("B")},
+	}}
+	e := newEngine(store, blobs, []api.Connector{conn}, nil)
+
+	sink := &recSink{}
+	report, err := e.Run(context.Background(), "p", nil, false, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(report.Sources) != 1 {
+		t.Fatalf("want 1 source report, got %d", len(report.Sources))
+	}
+	sr := report.Sources[0]
+	if sr.Key != "s1" || sr.Pulled != 2 || sr.Written != 2 || sr.Transformed != 0 || sr.Failed != 0 {
+		t.Fatalf("source report = %+v", sr)
+	}
+
+	// files written at the resolved paths, verbatim
+	wantA := filepath.Join("/vault", "raw", "refs", "a.md")
+	wantB := filepath.Join("/vault", "raw", "refs", "b.md")
+	if string(blobs.files[wantA]) != "A" || string(blobs.files[wantB]) != "B" {
+		t.Fatalf("blobs = %v", blobs.files)
+	}
+
+	// index rows: pre-transform hash, provenance, path
+	if len(store.puts) != 2 {
+		t.Fatalf("want 2 index rows, got %d", len(store.puts))
+	}
+	got := store.puts[0]
+	if got.ProjectID != "p" || got.SourceKey != "s1" || got.SourceType != "fake" || got.SourceID != "a" {
+		t.Errorf("index provenance = %+v", got)
+	}
+	if got.ContentHash != hashBytes([]byte("A")) {
+		t.Errorf("ContentHash = %q, want hash of source bytes", got.ContentHash)
+	}
+	if got.PayloadPath != wantA || got.NativeMIME != "text/markdown" {
+		t.Errorf("index path/mime = %+v", got)
+	}
+
+	// run recorded; sink saw start + finish
+	if store.recorded == nil {
+		t.Error("RecordRun not called")
+	}
+	if len(sink.started) != 1 || sink.started[0] != "s1" {
+		t.Errorf("sink.started = %v", sink.started)
+	}
+	if len(sink.finished) != 1 || sink.finished[0].Written != 2 {
+		t.Errorf("sink.finished = %+v", sink.finished)
+	}
+}
+
+func TestRunTransformHashesPreTransformBytes(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(&api.TransformConfig{Builtin: "up"}))
+	conn := fakeConn{typ: "fake", items: []api.RawContent{
+		{SourceID: "a", Ext: "md", Bytes: []byte("hi")},
+	}}
+	up := fakeTransformer{name: "up", fn: func(in api.RawContent) (api.RawContent, error) {
+		in.Bytes = []byte("HI") // uppercased output; Ext unchanged
+		return in, nil
+	}}
+	e := newEngine(store, blobs, []api.Connector{conn}, []api.Transformer{up})
+
+	report, err := e.Run(context.Background(), "p", nil, false, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := report.Sources[0]
+	if sr.Written != 1 || sr.Transformed != 1 {
+		t.Fatalf("source report = %+v", sr)
+	}
+	// transform OUTPUT is written...
+	want := filepath.Join("/vault", "raw", "refs", "a.md")
+	if string(blobs.files[want]) != "HI" {
+		t.Errorf("written = %q, want transform output HI", blobs.files[want])
+	}
+	// ...but the index hash is of the PRE-transform bytes (detection key)
+	if store.puts[0].ContentHash != hashBytes([]byte("hi")) {
+		t.Errorf("ContentHash must be of pre-transform bytes")
+	}
+}
+
+func TestRunPullErrorIsolatesSource(t *testing.T) {
+	cfg := api.ProjectConfig{ID: "p", Raw: api.FolderConfig{Sources: []api.SourceConfig{
+		{Key: "bad", Type: "bad", Dest: "refs", NameTemplate: "{source_id}.{ext}"},
+		{Key: "good", Type: "good", Dest: "refs", NameTemplate: "{source_id}.{ext}"},
+	}}}
+	store, blobs := newFakes(cfg)
+	bad := fakeConn{typ: "bad", err: errors.New("boom")}
+	good := fakeConn{typ: "good", items: []api.RawContent{{SourceID: "g", Ext: "md", Bytes: []byte("G")}}}
+	e := newEngine(store, blobs, []api.Connector{bad, good}, nil)
+
+	report, err := e.Run(context.Background(), "p", nil, false, &recSink{})
+	if err != nil {
+		t.Fatalf("run itself must not fail: %v", err)
+	}
+	byKey := map[string]api.SourceReport{}
+	for _, sr := range report.Sources {
+		byKey[sr.Key] = sr
+	}
+	if b := byKey["bad"]; b.Written != 0 || len(b.Errors) == 0 {
+		t.Errorf("bad source = %+v, want 0 written + an error", b)
+	}
+	if g := byKey["good"]; g.Written != 1 {
+		t.Errorf("good source = %+v, want 1 written despite sibling failing", g)
+	}
+	if store.recorded == nil {
+		t.Error("RecordRun must still be called after a source failure")
+	}
+}
+
+func TestRunItemTransformErrorIsolatesItem(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(&api.TransformConfig{Builtin: "picky"}))
+	conn := fakeConn{typ: "fake", items: []api.RawContent{
+		{SourceID: "a", Ext: "md", Bytes: []byte("a")},
+		{SourceID: "b", Ext: "md", Bytes: []byte("b")}, // this one fails to transform
+		{SourceID: "c", Ext: "md", Bytes: []byte("c")},
+	}}
+	picky := fakeTransformer{name: "picky", fn: func(in api.RawContent) (api.RawContent, error) {
+		if in.SourceID == "b" {
+			return api.RawContent{}, errors.New("bad item")
+		}
+		return in, nil
+	}}
+	e := newEngine(store, blobs, []api.Connector{conn}, []api.Transformer{picky})
+
+	report, err := e.Run(context.Background(), "p", nil, false, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := report.Sources[0]
+	if sr.Written != 2 || sr.Failed != 1 || sr.Transformed != 2 {
+		t.Fatalf("source report = %+v (want 2 written, 1 failed, 2 transformed)", sr)
+	}
+	if _, ok := blobs.files[filepath.Join("/vault", "raw", "refs", "b.md")]; ok {
+		t.Error("failed item must not be written to raw/")
+	}
+	if len(store.puts) != 2 {
+		t.Errorf("want 2 index rows (b skipped), got %d", len(store.puts))
+	}
+}
+
+func TestRunDryRunWritesNothing(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(nil))
+	conn := fakeConn{
+		typ:    "fake",
+		items:  []api.RawContent{{SourceID: "a", Ext: "md", Bytes: []byte("A")}},
+		onPull: func(c api.Cursor) { c.Set("tok") }, // even if the cursor advances...
+	}
+	e := newEngine(store, blobs, []api.Connector{conn}, nil)
+
+	report, err := e.Run(context.Background(), "p", nil, true, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := report.Sources[0]
+	if sr.Pulled != 1 || sr.Written != 0 {
+		t.Fatalf("dryRun report = %+v (want Pulled 1, Written 0)", sr)
+	}
+	if len(blobs.files) != 0 || len(store.puts) != 0 {
+		t.Error("dryRun must not write files or index rows")
+	}
+	if len(store.saved) != 0 { // ...it is NOT persisted on a dry run
+		t.Errorf("dryRun must not save the cursor, got %v", store.saved)
+	}
+}
+
+func TestRunSavesCursorWhenChanged(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(nil))
+	conn := fakeConn{
+		typ:    "fake",
+		items:  []api.RawContent{{SourceID: "a", Ext: "md", Bytes: []byte("A")}},
+		onPull: func(c api.Cursor) { c.Set("tok-1") },
+	}
+	e := newEngine(store, blobs, []api.Connector{conn}, nil)
+
+	if _, err := e.Run(context.Background(), "p", nil, false, &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	if store.saved["s1"] != "tok-1" {
+		t.Errorf("cursor = %q, want tok-1 saved after items written", store.saved["s1"])
+	}
+}
+
+func TestRunScopeFiltersSources(t *testing.T) {
+	cfg := api.ProjectConfig{ID: "p", Raw: api.FolderConfig{Sources: []api.SourceConfig{
+		{Key: "s1", Type: "fake", Dest: "a", NameTemplate: "{source_id}.{ext}"},
+		{Key: "s2", Type: "fake", Dest: "b", NameTemplate: "{source_id}.{ext}"},
+	}}}
+	store, blobs := newFakes(cfg)
+	conn := fakeConn{typ: "fake", items: []api.RawContent{{SourceID: "x", Ext: "md", Bytes: []byte("X")}}}
+	e := newEngine(store, blobs, []api.Connector{conn}, nil)
+
+	report, err := e.Run(context.Background(), "p", []string{"s2"}, false, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Sources) != 1 || report.Sources[0].Key != "s2" {
+		t.Fatalf("scope should run only s2, got %+v", report.Sources)
+	}
+}

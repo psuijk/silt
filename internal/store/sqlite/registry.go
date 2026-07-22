@@ -9,37 +9,51 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// RegisterProject adds a vault to the registry (silt init). Errors if the id is
-// already registered.
-func (s *Store) RegisterProject(v api.Vault) error {
-	if v.ID == "" || v.Location == "" {
-		return fmt.Errorf("store: RegisterProject: id and location are required")
+// RegisterProject adds a project to the registry (silt init). Errors if the id is
+// already registered. The `location` column holds the project's vault path.
+func (s *Store) RegisterProject(p api.Project) error {
+	if p.ID == "" || p.VaultPath == "" {
+		return fmt.Errorf("store: RegisterProject: id and vault path are required")
 	}
 	if _, err := s.db.Exec(
-		`INSERT INTO project (id, location, config_json) VALUES (?, ?, '')`, v.ID, v.Location,
+		`INSERT INTO project (id, location, config_json) VALUES (?, ?, '')`, p.ID, p.VaultPath,
 	); err != nil {
-		return fmt.Errorf("store: RegisterProject %q: %w", v.ID, err)
+		return fmt.Errorf("store: RegisterProject %q: %w", p.ID, err)
 	}
 	return nil
 }
 
-// ListProjects returns all registered vaults, ordered by id (silt list).
-func (s *Store) ListProjects() ([]api.Vault, error) {
+// ListProjects returns all registered projects, ordered by id (silt list).
+func (s *Store) ListProjects() ([]api.Project, error) {
 	rows, err := s.db.Query(`SELECT id, location FROM project ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: ListProjects: %w", err)
 	}
 	defer rows.Close()
 
-	var out []api.Vault
+	var out []api.Project
 	for rows.Next() {
-		var v api.Vault
-		if err := rows.Scan(&v.ID, &v.Location); err != nil {
+		var p api.Project
+		if err := rows.Scan(&p.ID, &p.VaultPath); err != nil {
 			return nil, fmt.Errorf("store: ListProjects scan: %w", err)
 		}
-		out = append(out, v)
+		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// Project returns one registry entry by id — its stable id and vault path. Errors
+// if the id is not registered. Used to resolve a run's raw/ root (the vault path).
+func (s *Store) Project(id string) (api.Project, error) {
+	var p api.Project
+	err := s.db.QueryRow(`SELECT id, location FROM project WHERE id=?`, id).Scan(&p.ID, &p.VaultPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.Project{}, fmt.Errorf("store: Project: %q not registered", id)
+	}
+	if err != nil {
+		return api.Project{}, fmt.Errorf("store: Project %q: %w", id, err)
+	}
+	return p, nil
 }
 
 // LoadConfig returns a project's config. A freshly-registered vault with no config
@@ -54,7 +68,7 @@ func (s *Store) LoadConfig(project string) (api.ProjectConfig, error) {
 		return api.ProjectConfig{}, fmt.Errorf("store: LoadConfig %q: %w", project, err)
 	}
 	if cj == "" {
-		return api.ProjectConfig{Project: project}, nil
+		return api.ProjectConfig{ID: project}, nil
 	}
 	var pc api.ProjectConfig
 	if err := yaml.Unmarshal([]byte(cj), &pc); err != nil {

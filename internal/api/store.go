@@ -8,8 +8,9 @@ import "context"
 // Postgres later, behind this seam (§4.5, §6.1).
 type Store interface {
 	// registry + source config — durable (0013)
-	ListProjects() ([]Vault, error)                     // silt list / update-all
-	RegisterProject(v Vault) error                      // silt init
+	ListProjects() ([]Project, error)                   // silt list / update-all
+	RegisterProject(p Project) error                    // silt init
+	Project(id string) (Project, error)                 // one registry entry (id + vault path)
 	LoadConfig(project string) (ProjectConfig, error)   // the live config
 	SaveConfig(project string, cfg ProjectConfig) error // UI config-write (add/remove source)
 

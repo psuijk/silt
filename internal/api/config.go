@@ -6,18 +6,20 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Vault is a registry entry: a project silt manages. Its source config is loaded
-// separately (Store.LoadConfig) so listing vaults stays cheap.
-type Vault struct {
-	ID       string // stable project/vault id
-	Location string // filesystem path to the vault (where raw/ lives)
+// Project is silt's registry entry for one managed project: its stable id and the
+// vault (the on-disk directory) it points at. A vault is silt-agnostic and holds no
+// engine state; the Project is silt's record of managing it. Source config is loaded
+// separately (Store.LoadConfig) so listing projects stays cheap.
+type Project struct {
+	ID        string // stable project id (== ProjectConfig.ID; the `project:` in project.yml)
+	VaultPath string // filesystem path to the vault (where raw/ lives)
 }
 
 // ProjectConfig is a project's parsed, validated config: the source set as a raw/
 // folder tree, plus output settings. This is the live config's in-memory form —
 // project.yml is only its import/export representation (0006/0013).
 type ProjectConfig struct {
-	Project  string       // project id / name (§7 `project:`)
+	ID       string       // the project's own id (== Project.ID); authored as `project:` in project.yml (§7)
 	Raw      FolderConfig // the raw/ tree ROOT: Raw.Sources land at raw/, Raw.Folders nest below (0012)
 	Output   OutputConfig
 	Schedule string // optional cron for passive freshness (serve only, §9)

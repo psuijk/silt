@@ -18,6 +18,7 @@ type Seq int64
 type RawContent struct {
 	SourceID   string            // stable id of this item within its source
 	MIME       string            // native mime of Bytes
+	Ext        string            // filename extension without the dot (e.g. "md", "vtt"); the producer declares it, feeds {ext} (§6.2). A transform sets its OUTPUT ext.
 	Bytes      []byte            // the content itself
 	Title      string            // optional human label (flows to ArtifactRef.Title)
 	OccurredAt *time.Time        // semantic timestamp (e.g. meeting date), if the source has one
@@ -31,7 +32,7 @@ type RawContent struct {
 // (ProjectID, SourceKey, SourceID), no revisions or history (0015).
 type RawArtifact struct {
 	Seq         Seq        // monotonic write sequence; bumped on each update (0011/0015)
-	ProjectID   string     // owning project/vault id (Vault.ID)
+	ProjectID   string     // owning project id (Project.ID)
 	SourceKey   string     // which source owns this artifact
 	SourceType  string     // the source's connector type
 	SourceID    string     // the source's NATIVE item id (gdoc doc_id, Jira key, meeting id); unique within its SourceKey
