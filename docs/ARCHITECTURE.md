@@ -474,7 +474,9 @@ The **`PathResolver`** expands the template per artifact, governed by:
 - **Latest-only (0015).** Each source item resolves to one stable path; a changed
   item overwrites it (atomic temp+rename). A **cross-source** collision — two
   sources resolving to the same path — is an error; a same-source overwrite is the
-  expected update.
+  expected update. That error is caught at **config-write** (source add/edit
+  validation), not during a run — the run loop trusts a validated config and the
+  resolver stays pure (0017).
 - **Path-traversal confined.** `dest` and every expanded segment are sanitized:
   reject `..`/absolute paths, slugify metadata, assert every path stays under
   the vault's `raw/`.
