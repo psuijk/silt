@@ -649,7 +649,7 @@ note the promotion.
 
 | Level                                        | Status                          | Hook today                                         | Named future use                                                                                                |
 | -------------------------------------------- | ------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; shared API rate budget; global orphan sweep                                        |
+| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; **shared API rate budget → now built as the per-source-type `Limiter` gate at `Pull`, 0018/§13**; global orphan sweep |
 | Project (one vault)                          | **Committed, active**           | run recorded (`finalize`); payload composed on demand (0011) | already in use                                                                                     |
 | Folder (`dest` block)                        | **Committed, hooks empty**      | `begin`/`finalize` present, no-op                  | transform defaults + **cache retention** (resolve in `begin`, 0007); retention _prune_ (in `finalize`)          |
 | Source (one connector)                       | **Deliberately flat — no seam** | none, on purpose                                   | —                                                                                                               |
@@ -782,11 +782,22 @@ enqueue) → render `RunReport`. `update` with no project loops the registry (§
 
 ## 13. Concurrency & the Go grain
 
-Deferred for v1 (sequential is fine) but leaning with the grain: per-source or
-per-item fan-out → bounded goroutine pool, `RunReport` aggregation via
-channel/mutex; `context.Context` already threads through `Pull`/`Apply` for
-cancellation/timeout (required by the exec transformer, §5). `serve`'s worker is
-the first real concurrency and is naturally goroutine-shaped.
+**Runs are concurrent; the gate is per-source-type (0018).** The serve layer fires a
+goroutine per `Engine.Run` — no run queue, no worker-pool cap on the number of runs.
+Safety is a process-global `core.Limiter` (counting semaphore keyed by `src.Type`),
+injected into the `Engine` and acquired around `conn.Pull`: all work against one external
+API shares one budget, so "update all" can't breach a rate limit no matter how many runs
+are in flight. A run-count cap would be the wrong axis (rate limits are per API, not per
+run). `context.Context` threads through `Pull`/`Apply` for cancellation/timeout (required
+by the exec transformer, §5).
+
+**Still sequential within a run (v1) — first planned optimization.** `walk` runs a
+project's sources in order, so a source blocked on the gate head-of-line-blocks that run's
+later sources (safe — a waiter holds no slot, no deadlock; cross-run parallelism keeps
+APIs busy). The first concurrency work after serve lands is to fan each in-scope source
+out to its own goroutine — the gate already makes that safe — with `SourceReport`
+aggregation via channel/mutex and a thread-safe `ProgressSink`. Marked at
+`internal/core/engine.go` (`walk`).
 
 ---
 
