@@ -92,9 +92,29 @@ type recSink struct {
 func (s *recSink) SourceStarted(k string)             { s.started = append(s.started, k) }
 func (s *recSink) SourceFinished(sr api.SourceReport) { s.finished = append(s.finished, sr) }
 
+// signalConn signals when its Pull is entered, so a test can observe whether the
+// rate gate let the run reach Pull. Pull returns immediately with no items.
+type signalConn struct {
+	typ     string
+	entered chan struct{}
+}
+
+func (c signalConn) Type() string                       { return c.typ }
+func (c signalConn) ParseConfig(yaml.Node) (any, error) { return nil, nil }
+func (c signalConn) Pull(context.Context, api.SourceConfig, api.Existing, api.Cursor) ([]api.RawContent, error) {
+	c.entered <- struct{}{}
+	return nil, nil
+}
+
 // --- harness ---------------------------------------------------------------
 
+// newEngine builds an engine with a permissive limiter (high default) so the run
+// loop tests aren't gated. Gate behaviour is exercised via newEngineWithLimiter.
 func newEngine(store api.Store, blobs api.Blobs, conns []api.Connector, trs []api.Transformer) *Engine {
+	return newEngineWithLimiter(store, blobs, conns, trs, NewLimiter(nil, 1000))
+}
+
+func newEngineWithLimiter(store api.Store, blobs api.Blobs, conns []api.Connector, trs []api.Transformer, lim *Limiter) *Engine {
 	cr := api.NewRegistry[api.Connector]()
 	for _, c := range conns {
 		cr.Register(c.Type(), c)
@@ -103,7 +123,7 @@ func newEngine(store api.Store, blobs api.Blobs, conns []api.Connector, trs []ap
 	for _, t := range trs {
 		tr.Register(t.Name(), t)
 	}
-	return NewEngine(store, blobs, cr, tr)
+	return NewEngine(store, blobs, cr, tr, lim)
 }
 
 // oneSourceCfg is a project with a single source landing in raw/refs/{source_id}.{ext}.
@@ -121,6 +141,45 @@ func oneSourceCfg(transform *api.TransformConfig) api.ProjectConfig {
 func newFakes(cfg api.ProjectConfig) (*fakeStore, *fakeBlobs) {
 	return &fakeStore{cfg: cfg, vaultPath: "/vault", saved: map[string]string{}},
 		&fakeBlobs{files: map[string][]byte{}}
+}
+
+// --- rate gate -------------------------------------------------------------
+
+// The engine must acquire the per-type rate gate BEFORE calling Pull. With the
+// type's only slot held, the run blocks at the gate and never reaches Pull;
+// freeing the slot lets it through — proving the gate wraps Pull, keyed by
+// src.Type.
+func TestRunAcquiresRateGateBeforePull(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	lim := NewLimiter(map[string]int{"fake": 1}, 10)
+	store, blobs := newFakes(oneSourceCfg(nil)) // source type is "fake"
+	e := newEngineWithLimiter(store, blobs, []api.Connector{signalConn{typ: "fake", entered: entered}}, nil, lim)
+
+	// hold the only "fake" slot, so the run must block at the gate before Pull.
+	rel, err := lim.Acquire(context.Background(), "fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.Run(context.Background(), "p", nil, false, api.NopSink{})
+		close(done)
+	}()
+
+	select {
+	case <-entered:
+		t.Fatal("Pull ran while the type's gate was full — gate not acquired before Pull")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	rel() // free the slot; the run proceeds through the gate into Pull
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("Pull did not run after the gate freed")
+	}
+	<-done
 }
 
 // --- tests -----------------------------------------------------------------
