@@ -12,7 +12,7 @@ func TestOpenRunsMigrations(t *testing.T) {
 	}
 	defer s.Close()
 
-	for _, tbl := range []string{"project", "cursor", "raw_artifact", "source_cache", "ingest_watermark", "run", "job"} {
+	for _, tbl := range []string{"project", "cursor", "raw_artifact", "source_cache", "ingest_watermark", "run"} {
 		var name string
 		if err := s.db.QueryRow(
 			`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl,

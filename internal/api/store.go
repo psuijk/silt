@@ -1,11 +1,9 @@
 package api
 
-import "context"
-
 // Store is silt's one persistence interface (0013): the vault registry, source
-// config, artifact index, cursors, ingestion watermark, run history, and job
-// queue. File CONTENT is not here — that is the Blobs provider. SQLite now,
-// Postgres later, behind this seam (§4.5, §6.1).
+// config, artifact index, cursors, ingestion watermark, and run history. File
+// CONTENT is not here — that is the Blobs provider. SQLite now, Postgres later,
+// behind this seam (§4.5, §6.1).
 type Store interface {
 	// registry + source config — durable (0013)
 	ListProjects() ([]Project, error)                   // silt list / update-all
@@ -28,9 +26,4 @@ type Store interface {
 	RecordRun(r RunReport) error
 	LastIngested(project string) (Seq, error)       // consumption watermark
 	AdvanceIngested(project string, upTo Seq) error // advanced on ingestion ACK
-
-	// job queue — async triggers (§9)
-	Enqueue(j Job) error                        // dedupe on EventID
-	ClaimJob(ctx context.Context) (*Job, error) // atomic claim for a worker
-	CompleteJob(id string, status JobStatus, report *RunReport) error
 }
