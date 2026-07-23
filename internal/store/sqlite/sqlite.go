@@ -11,6 +11,8 @@ import (
 
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
+
+	"github.com/psuijk/silt/internal/api"
 )
 
 //go:embed migrations/*.sql
@@ -20,6 +22,9 @@ var migrationsFS embed.FS
 type Store struct {
 	db *sql.DB
 }
+
+// compile-time check that *Store fully satisfies the api.Store contract.
+var _ api.Store = (*Store)(nil)
 
 // Open opens (creating if needed) the DB at path, sets WAL + foreign keys, and
 // applies any pending migrations. Safe to call repeatedly — migrations are a no-op
