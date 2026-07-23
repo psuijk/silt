@@ -1,7 +1,7 @@
 // Package sqlite is the SQLite-backed api.Store (0013, §6.1): the engine's one DB
-// — registry, source config, artifact index, cursors, ingestion watermark, run
-// history, and job queue. Pure-Go driver (modernc, no cgo, preserving the static
-// binary); embedded goose migrations run on Open.
+// — registry, source config, artifact index, cursors, ingestion watermark, and
+// run history. Pure-Go driver (modernc, no cgo, preserving the static binary);
+// embedded goose migrations run on Open.
 package sqlite
 
 import (
@@ -24,11 +24,18 @@ type Store struct {
 // Open opens (creating if needed) the DB at path, sets WAL + foreign keys, and
 // applies any pending migrations. Safe to call repeatedly — migrations are a no-op
 // once applied.
+//
+// The pool is pinned to a single connection (SetMaxOpenConns(1)): concurrent runs
+// (0018) write this DB from many goroutines, and SQLite allows only one writer at
+// a time — the pool serializes all access in-process so writers queue instead of
+// erroring SQLITE_BUSY. This is a SQLite-specific quirk confined to this impl; a
+// cloud Postgres Store (§10) uses a normal multi-connection pool.
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
+	db.SetMaxOpenConns(1)
 	for _, pragma := range []string{"PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON"} {
 		if _, err := db.Exec(pragma); err != nil {
 			db.Close()
