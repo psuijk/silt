@@ -48,7 +48,7 @@ func New(ctx context.Context, e engine, store projects) *Server {
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /trigger", s.handleTrigger)
 	s.mux.HandleFunc("POST /update-all", s.handleUpdateAll)
-	// GET /events (SSE) — next increment
+	s.mux.HandleFunc("GET /events", s.handleEvents)
 }
 
 // Handler exposes the router for cmd/silt to serve (and for httptest).
