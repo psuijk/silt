@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -132,10 +131,13 @@ func TestRunsExecuteConcurrently(t *testing.T) {
 
 // --- HTTP ------------------------------------------------------------------
 
-func TestHandleTriggerReturnsRunID(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+// POST /update/{project} runs exactly that project (id read from the path) and
+// returns its runID.
+func TestHandleUpdateOneReturnsRunID(t *testing.T) {
+	e := &fakeEngine{}
+	s := New(context.Background(), e, fakeProjects{})
 
-	req := httptest.NewRequest(http.MethodPost, "/trigger", strings.NewReader(`{"project":"p1"}`))
+	req := httptest.NewRequest(http.MethodPost, "/update/p1", nil)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	s.Wait()
@@ -152,25 +154,17 @@ func TestHandleTriggerReturnsRunID(t *testing.T) {
 	if resp.RunID == "" {
 		t.Fatal("no runId in response")
 	}
-}
-
-func TestHandleTriggerRejectsEmptyBody(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
-
-	req := httptest.NewRequest(http.MethodPost, "/trigger", strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status %d, want 400 for missing project", rec.Code)
+	if calls := e.projectCalls(); len(calls) != 1 || calls[0] != "p1" {
+		t.Fatalf("engine calls %v; want [p1] (project must come from the path)", calls)
 	}
 }
 
+// POST /update with no id runs every registered project.
 func TestHandleUpdateAllReturnsRunIDs(t *testing.T) {
 	e := &fakeEngine{}
 	s := New(context.Background(), e, fakeProjects{ids: []string{"a", "b"}})
 
-	req := httptest.NewRequest(http.MethodPost, "/update-all", nil)
+	req := httptest.NewRequest(http.MethodPost, "/update", nil)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	s.Wait()

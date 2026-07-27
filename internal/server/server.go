@@ -46,8 +46,8 @@ func New(ctx context.Context, e engine, store projects) *Server {
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("POST /trigger", s.handleTrigger)
-	s.mux.HandleFunc("POST /update-all", s.handleUpdateAll)
+	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate) // one project
+	s.mux.HandleFunc("POST /update", s.handleUpdateAll)        // all projects (omit id)
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 }
 
@@ -87,17 +87,15 @@ func (s *Server) Wait() { s.wg.Wait() }
 
 // --- handlers --------------------------------------------------------------
 
-func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Project string `json:"project"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Project == "" {
-		http.Error(w, `trigger: body must be {"project":"<id>"}`, http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, map[string]string{"runId": s.trigger(req.Project)})
+// handleUpdate starts a run for one project (POST /update/{project}). The id is a
+// path segment, not a body — the router only routes a non-empty segment here
+// (/update/ 404s; /update with no id is update-all), so PathValue is always set.
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]string{"runId": s.trigger(r.PathValue("project"))})
 }
 
+// handleUpdateAll starts a concurrent run for every registered project (POST
+// /update — the id-less sibling of handleUpdate).
 func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 	ids, err := s.updateAll()
 	if err != nil {

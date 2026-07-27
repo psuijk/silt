@@ -677,8 +677,8 @@ API** (UI — read/query, config-write, trigger; §4.5/6.3, 0010), the **MCP ser
 | **CLI**            | `silt update [PROJECT] [--source X]`                                          | in-process, sync | local, ad-hoc — the v1 path                     |
 | **UI**             | Connect API (web / native shell / extension) → engine API                     | sync or enqueued | manage sources, trigger, view status (§4.5, 0009) |
 | **Agent (MCP)**    | `silt_pending_status` / `silt_get_payload` / `silt_ack_ingested`               | in-process       | the ingesting LLM consuming payloads (0011)     |
-| **Scheduled**      | cron/systemd timer, or ACA scheduled job / KEDA cron → CLI or `POST /trigger` | sync or enqueued | passive freshness                               |
-| **Manual remote**  | `POST /trigger {project, source?}`                                            | enqueued         | a button/curl/phone shortcut against the server |
+| **Scheduled**      | cron/systemd timer, or ACA scheduled job / KEDA cron → CLI or `POST /update/{project}` | sync or enqueued | passive freshness                               |
+| **Manual remote**  | `POST /update/{project}` (one) or `POST /update` (all); id in the path, no body | concurrent, in-process (0018) | a button/curl/phone shortcut against the server |
 | **Webhook (push)** | `POST /webhooks/{provider}` from Read.ai etc.                                 | enqueued         | event-driven, near-real-time                    |
 
 **The webhook async split (within `serve`).** A webhook must return a fast `200`
@@ -702,13 +702,13 @@ current hash, and is a no-op; `UNIQUE(event_id)` on enqueue is the cheap first l
 
 **One store per deployment.** Local (CLI + UI + local `serve`) share one SQLite; a
 cloud deployment has its own store. When cloud, the manual trigger is `POST
-/trigger` on the same `serve` process, so local and cloud stay on one store.
+/update/{project}` on the same `serve` process, so local and cloud stay on one store.
 
 **Recommended sequence:** CLI first; then **`serve` with the Connect API + MCP**
 early, because the local UI (native shell, 0009) and the ingesting agent (0011)
 depend on it; scheduled runs when you want passive freshness; the `/webhooks/*` +
 worker path last, at the cloud move, sharing the same `serve` process and route as
-`/trigger`.
+`/update`.
 
 ---
 
