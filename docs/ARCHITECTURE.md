@@ -649,7 +649,7 @@ note the promotion.
 
 | Level                                        | Status                          | Hook today                                         | Named future use                                                                                                |
 | -------------------------------------------- | ------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; shared API rate budget; global orphan sweep                                        |
+| Cross-project (all vaults)                   | Registry built; hooks not       | none (registry drives `update-all`, 0006)          | cross-project run dashboard; **shared API rate budget → now built as the per-source-type `Limiter` gate at `Pull`, 0018/§13**; global orphan sweep |
 | Project (one vault)                          | **Committed, active**           | run recorded (`finalize`); payload composed on demand (0011) | already in use                                                                                     |
 | Folder (`dest` block)                        | **Committed, hooks empty**      | `begin`/`finalize` present, no-op                  | transform defaults + **cache retention** (resolve in `begin`, 0007); retention _prune_ (in `finalize`)          |
 | Source (one connector)                       | **Deliberately flat — no seam** | none, on purpose                                   | —                                                                                                               |
@@ -677,8 +677,8 @@ API** (UI — read/query, config-write, trigger; §4.5/6.3, 0010), the **MCP ser
 | **CLI**            | `silt update [PROJECT] [--source X]`                                          | in-process, sync | local, ad-hoc — the v1 path                     |
 | **UI**             | Connect API (web / native shell / extension) → engine API                     | sync or enqueued | manage sources, trigger, view status (§4.5, 0009) |
 | **Agent (MCP)**    | `silt_pending_status` / `silt_get_payload` / `silt_ack_ingested`               | in-process       | the ingesting LLM consuming payloads (0011)     |
-| **Scheduled**      | cron/systemd timer, or ACA scheduled job / KEDA cron → CLI or `POST /trigger` | sync or enqueued | passive freshness                               |
-| **Manual remote**  | `POST /trigger {project, source?}`                                            | enqueued         | a button/curl/phone shortcut against the server |
+| **Scheduled**      | cron/systemd timer, or ACA scheduled job / KEDA cron → CLI or `POST /update/{project}` | sync or enqueued | passive freshness                               |
+| **Manual remote**  | `POST /update/{project}` (one) or `POST /update` (all); id in the path, no body | concurrent, in-process (0018) | a button/curl/phone shortcut against the server |
 | **Webhook (push)** | `POST /webhooks/{provider}` from Read.ai etc.                                 | enqueued         | event-driven, near-real-time                    |
 
 **The webhook async split (within `serve`).** A webhook must return a fast `200`
@@ -702,13 +702,13 @@ current hash, and is a no-op; `UNIQUE(event_id)` on enqueue is the cheap first l
 
 **One store per deployment.** Local (CLI + UI + local `serve`) share one SQLite; a
 cloud deployment has its own store. When cloud, the manual trigger is `POST
-/trigger` on the same `serve` process, so local and cloud stay on one store.
+/update/{project}` on the same `serve` process, so local and cloud stay on one store.
 
 **Recommended sequence:** CLI first; then **`serve` with the Connect API + MCP**
 early, because the local UI (native shell, 0009) and the ingesting agent (0011)
 depend on it; scheduled runs when you want passive freshness; the `/webhooks/*` +
 worker path last, at the cloud move, sharing the same `serve` process and route as
-`/trigger`.
+`/update`.
 
 ---
 
@@ -782,11 +782,22 @@ enqueue) → render `RunReport`. `update` with no project loops the registry (§
 
 ## 13. Concurrency & the Go grain
 
-Deferred for v1 (sequential is fine) but leaning with the grain: per-source or
-per-item fan-out → bounded goroutine pool, `RunReport` aggregation via
-channel/mutex; `context.Context` already threads through `Pull`/`Apply` for
-cancellation/timeout (required by the exec transformer, §5). `serve`'s worker is
-the first real concurrency and is naturally goroutine-shaped.
+**Runs are concurrent; the gate is per-source-type (0018).** The serve layer fires a
+goroutine per `Engine.Run` — no run queue, no worker-pool cap on the number of runs.
+Safety is a process-global `core.Limiter` (counting semaphore keyed by `src.Type`),
+injected into the `Engine` and acquired around `conn.Pull`: all work against one external
+API shares one budget, so "update all" can't breach a rate limit no matter how many runs
+are in flight. A run-count cap would be the wrong axis (rate limits are per API, not per
+run). `context.Context` threads through `Pull`/`Apply` for cancellation/timeout (required
+by the exec transformer, §5).
+
+**Still sequential within a run (v1) — first planned optimization.** `walk` runs a
+project's sources in order, so a source blocked on the gate head-of-line-blocks that run's
+later sources (safe — a waiter holds no slot, no deadlock; cross-run parallelism keeps
+APIs busy). The first concurrency work after serve lands is to fan each in-scope source
+out to its own goroutine — the gate already makes that safe — with `SourceReport`
+aggregation via channel/mutex and a thread-safe `ProgressSink`. Marked at
+`internal/core/engine.go` (`walk`).
 
 ---
 

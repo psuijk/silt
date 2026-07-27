@@ -21,26 +21,3 @@ type SourceReport struct {
 	Failed      int      // items that failed (e.g. transform error); raw for them is absent
 	Errors      []string // captured errors, incl. transformer stderr
 }
-
-// JobStatus is the lifecycle state of a queued Job (serve/async, §9).
-type JobStatus string
-
-const (
-	JobPending JobStatus = "pending"
-	JobClaimed JobStatus = "claimed"
-	JobDone    JobStatus = "done"
-	JobFailed  JobStatus = "failed"
-)
-
-// Job is a queued unit of work for async triggers (a webhook worker, §9). EventID
-// is optional and UNIQUE — it gives webhook retries idempotency.
-type Job struct {
-	ID         string
-	ProjectID  string
-	SourceKey  string // optional; empty = whole project
-	EventID    string // optional; UNIQUE for webhook idempotency
-	Status     JobStatus
-	EnqueuedAt time.Time
-	ClaimedAt  *time.Time
-	Attempts   int
-}

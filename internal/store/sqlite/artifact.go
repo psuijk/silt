@@ -210,3 +210,11 @@ func (s *Store) RecordRun(r api.RunReport) error {
 	}
 	return nil
 }
+
+// PutSourceCache is the OPTIONAL pre-transform source cache (0007) — an M6 feature.
+// It is unimplemented and unused in v1 (no source declares cache retention and the
+// item pipeline never calls it); the method exists only to satisfy api.Store. The
+// source_cache table and SourceCache↔row mapping (seq vs id) are settled in M6.
+func (s *Store) PutSourceCache(api.SourceCache) error {
+	return errors.New("store: PutSourceCache not implemented (M6)")
+}

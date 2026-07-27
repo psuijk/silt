@@ -1,6 +1,15 @@
 package core
 
-import "github.com/psuijk/silt/internal/api"
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/psuijk/silt/internal/api"
+)
 
 // Engine owns silt's orchestration (§8.1). Every seam it drives is injected by
 // construction — the same Engine serves CLI, cron, and webhook worker; only the
@@ -11,21 +20,281 @@ type Engine struct {
 	connectors   *api.Registry[api.Connector]
 	transformers *api.Registry[api.Transformer]
 	resolver     PathResolver
+	limiter      *Limiter
 }
 
 // NewEngine wires the engine's dependencies. The registries are the populated
 // connector/transformer sets (impls register at init(), §4.6); the resolver is
-// pure and stateless (§6.2).
+// pure and stateless (§6.2). The limiter is the process-global per-source-type
+// rate gate (§8.2) — shared across all concurrent runs, so callers can fire many
+// runs at once and let the gate cap per-API concurrency.
 func NewEngine(
 	store api.Store,
 	blobs api.Blobs,
 	connectors *api.Registry[api.Connector],
 	transformers *api.Registry[api.Transformer],
+	limiter *Limiter,
 ) *Engine {
 	return &Engine{
 		store:        store,
 		blobs:        blobs,
 		connectors:   connectors,
 		transformers: transformers,
+		limiter:      limiter,
 	}
 }
+
+// Run executes one ingestion pass over a project and returns its RunReport (§8.1).
+// It is identical whether called by CLI, cron, or a webhook worker — only scope
+// differs: sources, if non-empty, restricts the pass to those source keys (nil =
+// all). dryRun detects and reports what WOULD change without writing. sink observes
+// per-source progress live (api.NopSink for callers that don't care).
+//
+// Failure is isolated: a source that fails to pull is recorded as an error on its
+// SourceReport and the pass continues — a source or item never fails the run (§8.1).
+func (e *Engine) Run(ctx context.Context, project string, sources []string, dryRun bool, sink api.ProgressSink) (api.RunReport, error) {
+	cfg, err := e.store.LoadConfig(project)
+	if err != nil {
+		return api.RunReport{}, err
+	}
+	proj, err := e.store.Project(project) // the vault path → raw/ root for writes
+	if err != nil {
+		return api.RunReport{}, err
+	}
+
+	r := &run{
+		project: project,
+		rawRoot: filepath.Join(proj.VaultPath, "raw"),
+		scope:   scopeSet(sources),
+		dryRun:  dryRun,
+		report:  newRunReport(project), // PROJECT lifecycle begins
+		sink:    sink,
+	}
+
+	e.walk(ctx, r, cfg.Raw) // nested folder walk from the raw/ root (0012)
+
+	report := r.report.finish()
+	if err := e.store.RecordRun(report); err != nil { // PROJECT finalize: record the run
+		return report, err
+	}
+	return report, nil
+}
+
+// run is the per-pass state threaded through the folder walk, so the walk and the
+// per-source steps aren't many-argument functions. The Engine itself stays
+// stateless across runs (§8.1).
+type run struct {
+	project string
+	rawRoot string          // absolute raw/ root under the project's vault (write target)
+	scope   map[string]bool // which source keys to run; nil = all
+	dryRun  bool
+	report  *runReport
+	sink    api.ProgressSink
+}
+
+// walk descends the raw/ folder tree depth-first, running each in-scope source
+// under its folder's begin/finalize lifecycle (§8.2). The hooks are committed but
+// empty in v1 — folder transform defaults and retention land on them later (§8.1).
+func (e *Engine) walk(ctx context.Context, r *run, f api.FolderConfig) {
+	fctx := beginFolder(f) // FOLDER begin — reserved (empty in v1)
+	// KNOWN LIMITATION — v1 runs sources within a run SEQUENTIALLY. A source
+	// blocked on the per-type rate gate (runSource → Limiter.Acquire) head-of-line
+	// blocks this run's later sources, even ones whose type is free. Deliberate for
+	// v1 (cross-run parallelism keeps APIs saturated), but this is the FIRST planned
+	// optimization once serve works: fan each in-scope source out to its own
+	// goroutine — the gate already makes that safe — with concurrent SourceReport
+	// aggregation + a thread-safe sink. See architecture.md §13. Prioritized TODO,
+	// not a permanent choice.
+	for _, src := range f.Sources {
+		if r.inScope(src.Key) {
+			e.runSource(ctx, r, fctx, src)
+		}
+	}
+	for _, sub := range f.Folders {
+		e.walk(ctx, r, sub)
+	}
+	fctx.finalize() // FOLDER finalize — reserved (no-op in v1)
+}
+
+// runSource is one source's unit of work — SOURCE has no lifecycle hook, on purpose
+// (§8.2). Detection is a black box: the loop resolves the connector, hands it the
+// scoped views, and takes whatever Pull returns. Every failure here is isolated to
+// this source — recorded as an error on its report, never failing the run (§8.1).
+func (e *Engine) runSource(ctx context.Context, r *run, fctx folderCtx, src api.SourceConfig) {
+	r.sink.SourceStarted(src.Key)
+	sr := api.SourceReport{Key: src.Key}
+	defer func() {
+		r.report.add(sr)
+		r.sink.SourceFinished(sr)
+	}()
+
+	conn, ok := e.connectors.Get(src.Type)
+	if !ok {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("no connector registered for type %q", src.Type))
+		return
+	}
+
+	// decode this connector's own fetch params from its `config:` block (§4.1).
+	params, err := conn.ParseConfig(src.RawConfig)
+	if err != nil {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("parse config: %v", err))
+		return
+	}
+	src.FetchParams = params
+
+	// per-source detection views, scoped by source_key (§4.3).
+	existing, err := e.store.ExistingFor(r.project, src.Key)
+	if err != nil {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("load existing: %v", err))
+		return
+	}
+	cursor, err := e.store.CursorFor(r.project, src.Key)
+	if err != nil {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("load cursor: %v", err))
+		return
+	}
+
+	// PER-SOURCE-TYPE rate gate (§8.2): block until this API's budget has a free
+	// slot, so many concurrent runs can't breach an external API's rate limit. The
+	// slot is held only across Pull (the API call), not the local write/index work.
+	release, err := e.limiter.Acquire(ctx, src.Type)
+	if err != nil {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("rate gate: %v", err))
+		return
+	}
+	// DETECTION lives inside Pull; the loop just writes what comes back (§8.1).
+	news, err := conn.Pull(ctx, src, existing, cursor)
+	release()
+	if err != nil {
+		sr.Errors = append(sr.Errors, fmt.Sprintf("pull: %v", err))
+		return
+	}
+	sr.Pulled = len(news)
+
+	if r.dryRun {
+		return // plan only: nothing written, cursor not advanced
+	}
+
+	e.applyItems(ctx, r, fctx, src, news, &sr) // item pipeline (next increment)
+
+	// token connectors only: persist the cursor AFTER items are written, and only
+	// if it changed — a crash before here just re-detects next run (§4.3/§8.1).
+	if cursor.Changed() {
+		if err := e.store.SaveCursor(r.project, src.Key, cursor.Get()); err != nil {
+			sr.Errors = append(sr.Errors, fmt.Sprintf("save cursor: %v", err))
+		}
+	}
+}
+
+// applyItems runs the fixed per-item pipeline for each pulled item (§8.1). A per-item
+// failure (e.g. a transform error) fails only that item — no raw/ artifact is written
+// for it, and the loop continues (§8.1).
+func (e *Engine) applyItems(ctx context.Context, r *run, fctx folderCtx, src api.SourceConfig, items []api.RawContent, sr *api.SourceReport) {
+	for _, item := range items {
+		if err := e.applyItem(ctx, r, fctx, src, item, sr); err != nil {
+			sr.Failed++
+			sr.Errors = append(sr.Errors, fmt.Sprintf("item %q: %v", item.SourceID, err))
+			continue
+		}
+		sr.Written++
+	}
+}
+
+// applyItem is the fixed pipeline for one item: transform (if declared) → resolve
+// path → write raw/ → index. The transform output IS the raw/ file; with no
+// transform the fetched bytes are written verbatim — there is no derived/ layer
+// (0007). The index row's ContentHash is the SOURCE (pre-transform) hash, the
+// detection key (0007/0015).
+func (e *Engine) applyItem(ctx context.Context, r *run, fctx folderCtx, src api.SourceConfig, item api.RawContent, sr *api.SourceReport) error {
+	srcHash := hashBytes(item.Bytes) // pre-transform hash — the detection key
+	fetchedAt := time.Now()
+
+	content := item
+	if src.Transform != nil { // v1: source transform only; folder defaults + cache retention are M6
+		t, err := e.resolveTransformer(src.Transform)
+		if err != nil {
+			return err
+		}
+		content, err = t.Apply(ctx, item)
+		if err != nil {
+			return fmt.Errorf("transform: %w", err)
+		}
+		sr.Transformed++
+	}
+
+	path, err := e.resolver.Resolve(r.rawRoot, src.Dest, src.NameTemplate, ResolveInput{
+		SourceID:   item.SourceID,
+		Ext:        content.Ext,
+		OccurredAt: item.OccurredAt,
+		FetchedAt:  fetchedAt,
+		Title:      item.Title,
+		Metadata:   item.Metadata,
+	})
+	if err != nil {
+		return err
+	}
+	if err := e.blobs.Write(path, content.Bytes); err != nil { // atomic overwrite (0015)
+		return fmt.Errorf("write: %w", err)
+	}
+
+	// UPSERT keyed by (project, source_key, source_id); the store bumps Seq (0015).
+	if err := e.store.PutRawArtifact(api.RawArtifact{
+		ProjectID:   r.project,
+		SourceKey:   src.Key,
+		SourceType:  src.Type,
+		SourceID:    item.SourceID,
+		FetchedAt:   fetchedAt,
+		OccurredAt:  item.OccurredAt,
+		NativeMIME:  item.MIME,
+		ContentHash: srcHash,
+		PayloadPath: path,
+		Title:       item.Title,
+		Metadata:    item.Metadata,
+	}); err != nil {
+		return fmt.Errorf("index: %w", err)
+	}
+	return nil
+}
+
+// resolveTransformer maps a source's TransformConfig to a registered Transformer.
+// Built-ins resolve from the registry; the external Exec path (§5) is not built yet.
+func (e *Engine) resolveTransformer(t *api.TransformConfig) (api.Transformer, error) {
+	if t.Builtin != "" {
+		tr, ok := e.transformers.Get(t.Builtin)
+		if !ok {
+			return nil, fmt.Errorf("no transformer registered for %q", t.Builtin)
+		}
+		return tr, nil
+	}
+	return nil, fmt.Errorf("exec transform not yet supported")
+}
+
+// hashBytes is the source (pre-transform) content hash used for detection (0007).
+func hashBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// inScope reports whether a source key is in this run's scope (nil scope = all).
+func (r *run) inScope(key string) bool { return r.scope == nil || r.scope[key] }
+
+// scopeSet turns a source-key filter into a set; empty/nil means "all sources".
+func scopeSet(sources []string) map[string]bool {
+	if len(sources) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(sources))
+	for _, s := range sources {
+		set[s] = true
+	}
+	return set
+}
+
+// folderCtx is a folder's lifecycle state (§8.2). In v1 it carries nothing yet:
+// beginFolder is where folder-level transform defaults / cache retention will
+// resolve, and finalize is where retention prune will run (both M6). The structure
+// is committed now so that policy has a home without reshaping the loop (§8.1).
+type folderCtx struct{}
+
+func beginFolder(api.FolderConfig) folderCtx { return folderCtx{} }
+func (folderCtx) finalize()                  {}

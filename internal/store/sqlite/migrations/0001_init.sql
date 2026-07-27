@@ -1,6 +1,7 @@
 -- +goose Up
 -- The engine's single DB (0013): registry + config + index + cursors + ingestion
--- watermark + run history + job queue. Latest-only, no revisions (0015).
+-- watermark + run history. Latest-only, no revisions (0015). The async job queue
+-- (§9) lands with the webhook/worker milestone; v1 runs sequentially.
 
 CREATE TABLE project (
     id          TEXT PRIMARY KEY,             -- vault id
@@ -57,19 +58,7 @@ CREATE TABLE run (
     report_json TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE job (
-    id          TEXT PRIMARY KEY,
-    project     TEXT NOT NULL,
-    source_key  TEXT,
-    event_id    TEXT UNIQUE,                  -- webhook idempotency (§9)
-    status      TEXT NOT NULL,
-    enqueued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    claimed_at  TIMESTAMP,
-    attempts    INTEGER NOT NULL DEFAULT 0
-);
-
 -- +goose Down
-DROP TABLE job;
 DROP TABLE run;
 DROP TABLE ingest_watermark;
 DROP TABLE source_cache;
