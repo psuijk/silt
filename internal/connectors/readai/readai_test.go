@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,21 @@ func TestParseConfigDecodesFolder(t *testing.T) {
 	}
 	if cfg := got.(config); cfg.Folder != "ACME calls" {
 		t.Fatalf("folder = %q, want %q", cfg.Folder, "ACME calls")
+	}
+}
+
+// A `since` date decodes into time.Time (YAML native timestamp).
+func TestParseConfigDecodesSince(t *testing.T) {
+	got, err := Connector{}.ParseConfig(block(t, "folder: axiom\nsince: 2026-07-16\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := got.(config)
+	if cfg.Folder != "axiom" {
+		t.Fatalf("folder = %q, want axiom", cfg.Folder)
+	}
+	if want := time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC); !cfg.Since.Equal(want) {
+		t.Fatalf("since = %v, want %v", cfg.Since, want)
 	}
 }
 
@@ -142,6 +158,49 @@ func TestPullFirstRunPullsAllAndMaps(t *testing.T) {
 	}
 	if q.Has("start_time_ms.gt") {
 		t.Fatalf("first run must not send start_time_ms.gt; got %q", q.Get("start_time_ms.gt"))
+	}
+}
+
+// First run with a `since` floor sends a server-side start_time_ms.gte and no .gt.
+func TestPullFirstRunSinceSetsFloor(t *testing.T) {
+	since := time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC)
+	var gotReq *http.Request
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		gotReq = r
+		return okJSON(`{"has_more":false,"data":[]}`), nil
+	})
+	cfg := api.SourceConfig{Key: "k", Type: sourceType, FetchParams: config{Since: since}}
+	if _, err := c.Pull(context.Background(), cfg, existingLatest{ok: false}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q := gotReq.URL.Query()
+	if got := q.Get("start_time_ms.gte"); got != strconv.FormatInt(since.UnixMilli(), 10) {
+		t.Fatalf("start_time_ms.gte = %q, want %d", got, since.UnixMilli())
+	}
+	if q.Has("start_time_ms.gt") {
+		t.Fatalf("first run must not send .gt; got %q", q.Get("start_time_ms.gt"))
+	}
+}
+
+// Once a watermark exists it wins over `since` (Latest is always >= since).
+func TestPullLatestOverridesSince(t *testing.T) {
+	latest := time.UnixMilli(1785430460899).UTC()
+	since := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	var gotReq *http.Request
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		gotReq = r
+		return okJSON(`{"has_more":false,"data":[]}`), nil
+	})
+	cfg := api.SourceConfig{Key: "k", Type: sourceType, FetchParams: config{Since: since}}
+	if _, err := c.Pull(context.Background(), cfg, existingLatest{t: latest, ok: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	q := gotReq.URL.Query()
+	if got := q.Get("start_time_ms.gt"); got != strconv.FormatInt(latest.UnixMilli(), 10) {
+		t.Fatalf(".gt = %q, want %d (Latest wins)", got, latest.UnixMilli())
+	}
+	if q.Has("start_time_ms.gte") {
+		t.Fatalf("must not send .gte when Latest exists; got %q", q.Get("start_time_ms.gte"))
 	}
 }
 

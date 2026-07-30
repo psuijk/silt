@@ -44,7 +44,8 @@ func (t StaticToken) Token(context.Context) (string, error) { return string(t), 
 // empty → every meeting in the account. The account itself is fixed by the injected
 // credential, so it is not part of config (§10 — secrets are not in project.yml).
 type config struct {
-	Folder string `yaml:"folder"`
+	Folder string    `yaml:"folder"`
+	Since  time.Time `yaml:"since"` // optional first-run floor: don't fetch meetings before this
 }
 
 // Connector implements api.Connector for Read.ai. Both dependencies are injected so
@@ -118,8 +119,15 @@ func (c Connector) Pull(ctx context.Context, cfg api.SourceConfig, existing api.
 	q := url.Values{}
 	q.Set("limit", "10")
 	q.Add("expand[]", "transcript")
+	// Date floor. After the first run the watermark (Latest) drives detection with a
+	// strict `.gt`. On the FIRST run (no watermark) an optional `since` bounds how far
+	// back to fetch — the ONLY server-side narrowing Read.ai offers (there is no folder
+	// filter), so without it the first run scans the entire account and can outlive a
+	// static token. Latest wins once it exists (it is always >= since).
 	if latest, ok := existing.Latest(); ok {
 		q.Set("start_time_ms.gt", strconv.FormatInt(latest.UnixMilli(), 10))
+	} else if !params.Since.IsZero() {
+		q.Set("start_time_ms.gte", strconv.FormatInt(params.Since.UnixMilli(), 10))
 	}
 
 	var out []api.RawContent
