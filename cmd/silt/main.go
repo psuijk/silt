@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -56,15 +57,13 @@ func main() {
 	connectors := api.NewRegistry[api.Connector]()
 	transformers := api.NewRegistry[api.Transformer]()
 
-	// readai — the Read.ai connector (M1). Its Bearer comes from env, not project.yml
-	// (§10, secrets). StaticToken does NOT refresh, so this is a ~10-min smoke-test
-	// path until the OAuth client lands; an absent token is a run-time auth failure
-	// (logged now), not a missing connector.
-	readaiToken := os.Getenv("READAI_API_TOKEN")
-	if readaiToken == "" {
-		log.Print("silt: READAI_API_TOKEN not set — readai pulls will fail auth until it is")
+	// readai — the Read.ai connector (M1). Credentials come from env, not project.yml
+	// (§10, secrets); the token source is chosen in buildReadaiTokenSource.
+	readaiTokens, err := buildReadaiTokenSource(*dbPath)
+	if err != nil {
+		log.Fatalf("silt: readai token source: %v", err)
 	}
-	readaiConn := readai.New(&http.Client{Timeout: 30 * time.Second}, readai.StaticToken(readaiToken))
+	readaiConn := readai.New(&http.Client{Timeout: 30 * time.Second}, readaiTokens)
 	connectors.Register(readaiConn.Type(), readaiConn)
 
 	// Per-source-type rate gate (0018): default 4 concurrent calls per API until
@@ -125,4 +124,26 @@ func importConfig(store *sqlite.Store, ymlPath, vault string) error {
 	}
 	log.Printf("silt: imported project %q (vault %s)", cfg.ID, vault)
 	return nil
+}
+
+// buildReadaiTokenSource picks the readai credential path from env (§10 — secrets
+// never in project.yml). With client creds it returns the auto-refreshing OAuth
+// source, persisting the rotating refresh token next to the DB so restarts survive
+// (the env refresh token is only the first-boot seed). Fallbacks: a static
+// READAI_API_TOKEN (no refresh, ~10 min) for a quick smoke test; else an empty
+// static token so readai still registers and pulls fail with a clear auth error
+// rather than "no connector".
+func buildReadaiTokenSource(dbPath string) (readai.TokenSource, error) {
+	id, secret := os.Getenv("READAI_CLIENT_ID"), os.Getenv("READAI_CLIENT_SECRET")
+	if id != "" && secret != "" {
+		tokenPath := filepath.Join(filepath.Dir(dbPath), "readai-refresh.json")
+		log.Printf("silt: readai using OAuth (refresh token persisted at %s)", tokenPath)
+		return readai.NewOAuthTokenSource(&http.Client{Timeout: 30 * time.Second}, id, secret, os.Getenv("READAI_REFRESH_TOKEN"), tokenPath)
+	}
+	if t := os.Getenv("READAI_API_TOKEN"); t != "" {
+		log.Print("silt: readai using static READAI_API_TOKEN (no refresh; ~10 min)")
+		return readai.StaticToken(t), nil
+	}
+	log.Print("silt: no Read.ai credentials in env — readai pulls will fail auth")
+	return readai.StaticToken(""), nil
 }
