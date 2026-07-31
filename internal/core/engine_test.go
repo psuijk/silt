@@ -22,6 +22,7 @@ type fakeStore struct {
 	puts      []api.RawArtifact
 	saved     map[string]string // source_key -> cursor token
 	recorded  *api.RunReport
+	refs      []api.ArtifactRef // returned by ArtifactsForWindow (for Payload)
 }
 
 func (f *fakeStore) LoadConfig(string) (api.ProjectConfig, error) { return f.cfg, nil }
@@ -33,6 +34,9 @@ func (f *fakeStore) CursorFor(string, string) (api.Cursor, error)     { return &
 func (f *fakeStore) SaveCursor(_, key, tok string) error              { f.saved[key] = tok; return nil }
 func (f *fakeStore) PutRawArtifact(a api.RawArtifact) error           { f.puts = append(f.puts, a); return nil }
 func (f *fakeStore) RecordRun(r api.RunReport) error                  { f.recorded = &r; return nil }
+func (f *fakeStore) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
+	return f.refs, nil
+}
 
 type fakeExisting struct{}
 
@@ -123,7 +127,8 @@ func newEngineWithLimiter(store api.Store, blobs api.Blobs, conns []api.Connecto
 	for _, t := range trs {
 		tr.Register(t.Name(), t)
 	}
-	return NewEngine(store, blobs, cr, tr, lim)
+	// run-loop tests don't compose manifests, so an empty writer registry is fine.
+	return NewEngine(store, blobs, cr, tr, api.NewRegistry[api.ManifestWriter](), lim)
 }
 
 // oneSourceCfg is a project with a single source landing in raw/refs/{source_id}.{ext}.
@@ -387,5 +392,62 @@ func TestRunScopeFiltersSources(t *testing.T) {
 	}
 	if len(report.Sources) != 1 || report.Sources[0].Key != "s2" {
 		t.Fatalf("scope should run only s2, got %+v", report.Sources)
+	}
+}
+
+// --- Payload (on-demand compose) -------------------------------------------
+
+// captureWriter records what the engine hands the ManifestWriter, so we can assert
+// the compose step (path relativity, window pass-through) without depending on any
+// concrete manifest format.
+type captureWriter struct {
+	gotRefs []api.ArtifactRef
+	gotCfg  api.OutputConfig
+}
+
+func (*captureWriter) Name() string { return "fake" }
+func (w *captureWriter) Render(refs []api.ArtifactRef, cfg api.OutputConfig) (string, error) {
+	w.gotRefs, w.gotCfg = refs, cfg
+	return "RENDERED", nil
+}
+
+func payloadEngine(store api.Store, mr *api.Registry[api.ManifestWriter]) *Engine {
+	return NewEngine(store, &fakeBlobs{files: map[string][]byte{}},
+		api.NewRegistry[api.Connector](), api.NewRegistry[api.Transformer](), mr, NewLimiter(nil, 1))
+}
+
+// Payload resolves the configured writer, converts index paths to vault-relative,
+// and passes the config's window through.
+func TestPayloadComposesVaultRelativeRefs(t *testing.T) {
+	occ := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		cfg:       api.ProjectConfig{ID: "p", Output: api.OutputConfig{Format: "fake", Window: api.WindowLatest}},
+		vaultPath: "/vault",
+		refs:      []api.ArtifactRef{{SourceKey: "acme", SourceType: "readai", Path: "/vault/raw/transcripts/2026-07/x.txt", OccurredAt: &occ}},
+	}
+	w := &captureWriter{}
+	mr := api.NewRegistry[api.ManifestWriter]()
+	mr.Register(w.Name(), w)
+
+	out, err := payloadEngine(store, mr).Payload("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "RENDERED" {
+		t.Fatalf("out = %q, want RENDERED (from the resolved writer)", out)
+	}
+	if len(w.gotRefs) != 1 || w.gotRefs[0].Path != "raw/transcripts/2026-07/x.txt" {
+		t.Fatalf("writer got path %q; want vault-relative raw/transcripts/2026-07/x.txt", w.gotRefs[0].Path)
+	}
+	if w.gotCfg.Window != api.WindowLatest {
+		t.Fatalf("writer got window %q, want latest", w.gotCfg.Window)
+	}
+}
+
+// An unregistered output format is a clear error, not a panic.
+func TestPayloadErrorsOnUnknownWriter(t *testing.T) {
+	store := &fakeStore{cfg: api.ProjectConfig{ID: "p", Output: api.OutputConfig{Format: "nope"}}, vaultPath: "/vault"}
+	if _, err := payloadEngine(store, api.NewRegistry[api.ManifestWriter]()).Payload("p"); err == nil {
+		t.Fatal("want error for unregistered writer")
 	}
 }

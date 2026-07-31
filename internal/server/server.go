@@ -16,6 +16,7 @@ import (
 // tests, per "accept interfaces" (§4.5).
 type engine interface {
 	Run(ctx context.Context, project string, sources []string, dryRun bool, sink api.ProgressSink) (api.RunReport, error)
+	Payload(project string) (string, error)
 }
 
 // projects is the slice of the Store the server needs for update-all.
@@ -48,6 +49,7 @@ func New(ctx context.Context, e engine, store projects) *Server {
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate) // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)        // all projects (omit id)
+	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 }
 
@@ -103,6 +105,18 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, map[string][]string{"runIds": ids})
+}
+
+// handlePayload composes and returns a project's manifest on demand (GET
+// /payload/{project}, 0011) — a fresh query result, never a stored file. Read-only.
+func (s *Server) handlePayload(w http.ResponseWriter, r *http.Request) {
+	text, err := s.engine.Payload(r.PathValue("project"))
+	if err != nil {
+		http.Error(w, "payload: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = w.Write([]byte(text))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
