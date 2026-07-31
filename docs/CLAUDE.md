@@ -32,9 +32,13 @@ store.
   index + cursors + ingestion watermark + history); `project.yml` is import/export
   helpers over it (0006/0013). There is **no** separate `config` provider.
 - **Change-detection lives inside each connector's `Pull`.** No `StateStrategy`.
-  Only change-token connectors persist state (an opaque cursor); date/hash detection
-  is derived from the index, where `content_hash` holds the **source (pre-transform)
-  hash**.
+  Change-token connectors persist an opaque cursor; date/hash **steady-state**
+  detection is derived from the index, where `content_hash` holds the **source
+  (pre-transform) hash**. **Exception (0019):** a date-based connector doing deep
+  historical **backfill** may use the cursor to hold its ascending-window *frontier*
+  (which the index can't express); steady-state detection stays index-derived. Deep
+  backfill also makes the engine **loop `Pull`** per source until the cursor stops
+  advancing (0019) — steady-state is still a single iteration.
 - **A source's destination is the config block it's under.** No per-source `dest`
   field. Many sources may share a folder; each artifact is owned by one source
   (`source_key`). No two sources in a folder claim the same path.

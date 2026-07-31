@@ -93,6 +93,9 @@ func TestParseConfigRejectsNonScalarFolder(t *testing.T) {
 
 // --- Pull ------------------------------------------------------------------
 
+// testNow is the fixed "now" for window-boundary tests (injected via c.now).
+var testNow = time.Date(2026, 7, 31, 0, 0, 0, 0, time.UTC)
+
 // roundTripFunc adapts a function to http.RoundTripper so tests hand the client
 // canned responses without a live server — the idiomatic Go HTTP fake. The fake
 // receives the real *http.Request, so tests also assert the URL/query/headers built.
@@ -104,9 +107,11 @@ func okJSON(body string) *http.Response {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
 }
 
-// testConn builds a Connector whose HTTP is served by fn, with a fixed Bearer.
+// testConn builds a Connector served by fn, with a fixed Bearer and the fixed clock.
 func testConn(fn func(*http.Request) (*http.Response, error)) Connector {
-	return New(&http.Client{Transport: roundTripFunc(fn)}, StaticToken("ory_at_x"))
+	c := New(&http.Client{Transport: roundTripFunc(fn)}, StaticToken("ory_at_x"))
+	c.now = func() time.Time { return testNow }
+	return c
 }
 
 // srcCfg is a resolved readai SourceConfig scoped to folder (empty = whole account).
@@ -114,7 +119,7 @@ func srcCfg(folder string) api.SourceConfig {
 	return api.SourceConfig{Key: "acme-calls", Type: sourceType, FetchParams: config{Folder: folder}}
 }
 
-// existingLatest is a canned Existing whose Latest() the date filter reads.
+// existingLatest is a canned Existing whose Latest() live mode reads.
 type existingLatest struct {
 	t  time.Time
 	ok bool
@@ -124,9 +129,50 @@ func (e existingLatest) Latest() (time.Time, bool) { return e.t, e.ok }
 func (existingLatest) HasHash(string) bool         { return false }
 func (existingLatest) Has(string) bool             { return false }
 
-// First run (no Latest): pulls all, maps fields, and sends auth + expand but NO date
-// filter.
-func TestPullFirstRunPullsAllAndMaps(t *testing.T) {
+// fakeCursor is the engine-persisted opaque cursor (0019 backfill state).
+type fakeCursor struct {
+	val     string
+	changed bool
+}
+
+func (c *fakeCursor) Get() string { return c.val }
+func (c *fakeCursor) Set(s string) {
+	if s != c.val {
+		c.val, c.changed = s, true
+	}
+}
+func (c *fakeCursor) Changed() bool { return c.changed }
+
+// countingToken records how many times Token is called (to prove per-page fetch).
+type countingToken struct{ n int }
+
+func (t *countingToken) Token(context.Context) (string, error) { t.n++; return "tok", nil }
+
+// The Bearer is fetched once PER PAGE, not once for the whole scan — so a long
+// paginated pull can refresh a token that expires mid-scan.
+func TestPullFetchesTokenPerPage(t *testing.T) {
+	tok := &countingToken{}
+	var calls int
+	c := New(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return okJSON(`{"has_more":true,"data":[{"id":"m1","start_time_ms":1,"end_time_ms":2,"title":"a","transcript":{"text":"A"}}]}`), nil
+		}
+		return okJSON(`{"has_more":false,"data":[{"id":"m2","start_time_ms":3,"end_time_ms":4,"title":"b","transcript":{"text":"B"}}]}`), nil
+	})}, tok)
+
+	// live cursor so it runs a single steady-state fetch that paginates twice.
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err != nil {
+		t.Fatal(err)
+	}
+	if tok.n != 2 {
+		t.Fatalf("Token called %d times, want 2 (once per page)", tok.n)
+	}
+}
+
+// Field mapping (meeting -> RawContent), exercised in live mode with an epoch floor.
+func TestPullMapsMeeting(t *testing.T) {
 	var gotReq *http.Request
 	c := testConn(func(r *http.Request) (*http.Response, error) {
 		gotReq = r
@@ -135,7 +181,8 @@ func TestPullFirstRunPullsAllAndMaps(t *testing.T) {
 		]}`), nil
 	})
 
-	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{ok: false}, nil)
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,79 +197,135 @@ func TestPullFirstRunPullsAllAndMaps(t *testing.T) {
 		t.Fatalf("OccurredAt = %v", it.OccurredAt)
 	}
 	if got := gotReq.Header.Get("Authorization"); got != "Bearer ory_at_x" {
-		t.Fatalf("auth header = %q, want Bearer ory_at_x", got)
+		t.Fatalf("auth header = %q", got)
 	}
 	q := gotReq.URL.Query()
 	if q.Get("limit") != "10" || q.Get("expand[]") != "transcript" {
 		t.Fatalf("query = %v; want limit=10 & expand[]=transcript", q)
 	}
-	if q.Has("start_time_ms.gt") {
-		t.Fatalf("first run must not send start_time_ms.gt; got %q", q.Get("start_time_ms.gt"))
+}
+
+// Fresh + no `since`: go straight to live floored at now (no history), and record
+// that in the cursor. Query is `.gt now` (which excludes all past meetings).
+func TestPullFreshNoSinceGoesLiveAtNow(t *testing.T) {
+	var gotReq *http.Request
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		gotReq = r
+		return okJSON(`{"has_more":false,"data":[]}`), nil
+	})
+	cur := &fakeCursor{}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err != nil {
+		t.Fatal(err)
+	}
+	if cur.val != liveCursor(testNow) {
+		t.Fatalf("cursor = %q, want %q (live floored at now)", cur.val, liveCursor(testNow))
+	}
+	q := gotReq.URL.Query()
+	if got := q.Get("start_time_ms.gt"); got != strconv.FormatInt(testNow.UnixMilli(), 10) {
+		t.Fatalf(".gt = %q, want now=%d", got, testNow.UnixMilli())
+	}
+	if q.Has("start_time_ms.gte") || q.Has("start_time_ms.lt") {
+		t.Fatalf("live must not send a window; got gte=%q lt=%q", q.Get("start_time_ms.gte"), q.Get("start_time_ms.lt"))
 	}
 }
 
-// First run with a `since` floor sends a server-side start_time_ms.gte and no .gt.
-func TestPullFirstRunSinceSetsFloor(t *testing.T) {
-	since := time.Date(2026, 7, 16, 0, 0, 0, 0, time.UTC)
+// Fresh + `since` in the past: begin backfill — one window [since, since+Δ) and the
+// cursor advances to the next window.
+func TestPullFreshSinceStartsBackfill(t *testing.T) {
+	since := testNow.AddDate(0, 0, -90)
 	var gotReq *http.Request
 	c := testConn(func(r *http.Request) (*http.Response, error) {
 		gotReq = r
 		return okJSON(`{"has_more":false,"data":[]}`), nil
 	})
 	cfg := api.SourceConfig{Key: "k", Type: sourceType, FetchParams: config{Since: since}}
-	if _, err := c.Pull(context.Background(), cfg, existingLatest{ok: false}, nil); err != nil {
+	cur := &fakeCursor{}
+	if _, err := c.Pull(context.Background(), cfg, existingLatest{}, cur); err != nil {
 		t.Fatal(err)
 	}
 	q := gotReq.URL.Query()
-	if got := q.Get("start_time_ms.gte"); got != strconv.FormatInt(since.UnixMilli(), 10) {
-		t.Fatalf("start_time_ms.gte = %q, want %d", got, since.UnixMilli())
+	if q.Get("start_time_ms.gte") != strconv.FormatInt(since.UnixMilli(), 10) {
+		t.Fatalf("gte = %q, want since=%d", q.Get("start_time_ms.gte"), since.UnixMilli())
 	}
-	if q.Has("start_time_ms.gt") {
-		t.Fatalf("first run must not send .gt; got %q", q.Get("start_time_ms.gt"))
+	end := since.Add(backfillWindow)
+	if q.Get("start_time_ms.lt") != strconv.FormatInt(end.UnixMilli(), 10) {
+		t.Fatalf("lt = %q, want since+Δ=%d", q.Get("start_time_ms.lt"), end.UnixMilli())
+	}
+	if cur.val != backfillCursor(end) {
+		t.Fatalf("cursor = %q, want %q (next window)", cur.val, backfillCursor(end))
 	}
 }
 
-// Once a watermark exists it wins over `since` (Latest is always >= since).
-func TestPullLatestOverridesSince(t *testing.T) {
-	latest := time.UnixMilli(1785430460899).UTC()
-	since := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+// A backfill cursor mid-history advances by exactly one window.
+func TestPullBackfillAdvancesWindow(t *testing.T) {
+	start := testNow.AddDate(0, 0, -90)
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		return okJSON(`{"has_more":false,"data":[]}`), nil
+	})
+	cur := &fakeCursor{val: backfillCursor(start)}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err != nil {
+		t.Fatal(err)
+	}
+	if want := backfillCursor(start.Add(backfillWindow)); cur.val != want {
+		t.Fatalf("cursor = %q, want %q", cur.val, want)
+	}
+}
+
+// When a window reaches the present, backfill flips to live (floored at now).
+func TestPullBackfillCatchUpFlipsToLive(t *testing.T) {
+	start := testNow.AddDate(0, 0, -10) // start+Δ (30d) > now → caught up
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		return okJSON(`{"has_more":false,"data":[]}`), nil
+	})
+	cur := &fakeCursor{val: backfillCursor(start)}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err != nil {
+		t.Fatal(err)
+	}
+	if cur.val != liveCursor(testNow) {
+		t.Fatalf("cursor = %q, want %q (flip to live)", cur.val, liveCursor(testNow))
+	}
+}
+
+// Live mode is index-derived: gt = Latest when it's newer than the floor.
+func TestPullLiveUsesLatestOverFloor(t *testing.T) {
+	floor := testNow.AddDate(0, 0, -100)
+	latest := testNow.AddDate(0, 0, -5)
 	var gotReq *http.Request
 	c := testConn(func(r *http.Request) (*http.Response, error) {
 		gotReq = r
 		return okJSON(`{"has_more":false,"data":[]}`), nil
 	})
-	cfg := api.SourceConfig{Key: "k", Type: sourceType, FetchParams: config{Since: since}}
-	if _, err := c.Pull(context.Background(), cfg, existingLatest{t: latest, ok: true}, nil); err != nil {
+	cur := &fakeCursor{val: liveCursor(floor)}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{t: latest, ok: true}, cur); err != nil {
 		t.Fatal(err)
 	}
-	q := gotReq.URL.Query()
-	if got := q.Get("start_time_ms.gt"); got != strconv.FormatInt(latest.UnixMilli(), 10) {
-		t.Fatalf(".gt = %q, want %d (Latest wins)", got, latest.UnixMilli())
+	if got := gotReq.URL.Query().Get("start_time_ms.gt"); got != strconv.FormatInt(latest.UnixMilli(), 10) {
+		t.Fatalf(".gt = %q, want Latest=%d", got, latest.UnixMilli())
 	}
-	if q.Has("start_time_ms.gte") {
-		t.Fatalf("must not send .gte when Latest exists; got %q", q.Get("start_time_ms.gte"))
+	if cur.changed {
+		t.Fatal("live mode must not change the cursor")
 	}
 }
 
-// With a prior item, the newest OccurredAt becomes the server-side start_time_ms.gt.
-func TestPullSinceLatestSetsDateFilter(t *testing.T) {
-	latest := time.UnixMilli(1733800000000).UTC()
+// Live mode with an empty index falls back to the floor (never an unbounded scan).
+func TestPullLiveFloorWhenNoIndex(t *testing.T) {
+	floor := testNow.AddDate(0, 0, -100)
 	var gotReq *http.Request
 	c := testConn(func(r *http.Request) (*http.Response, error) {
 		gotReq = r
 		return okJSON(`{"has_more":false,"data":[]}`), nil
 	})
-
-	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{t: latest, ok: true}, nil); err != nil {
+	cur := &fakeCursor{val: liveCursor(floor)}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err != nil {
 		t.Fatal(err)
 	}
-	if got := gotReq.URL.Query().Get("start_time_ms.gt"); got != "1733800000000" {
-		t.Fatalf("start_time_ms.gt = %q, want 1733800000000", got)
+	if got := gotReq.URL.Query().Get("start_time_ms.gt"); got != strconv.FormatInt(floor.UnixMilli(), 10) {
+		t.Fatalf(".gt = %q, want floor=%d", got, floor.UnixMilli())
 	}
 }
 
-// has_more drives cursor pagination: page 2's cursor is the last id of page 1, and
-// items from all pages are returned.
+// has_more drives PAGE pagination within one query: page 2's page-cursor is the last
+// id of page 1, and items from all pages are returned.
 func TestPullPaginatesByCursor(t *testing.T) {
 	var calls int
 	var page2Cursor string
@@ -240,18 +343,13 @@ func TestPullPaginatesByCursor(t *testing.T) {
 		]}`), nil
 	})
 
-	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, nil)
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
-	}
-	if page2Cursor != "m2" {
-		t.Fatalf("page-2 cursor = %q, want m2 (last id of page 1)", page2Cursor)
-	}
-	if len(items) != 3 {
-		t.Fatalf("got %d items, want 3", len(items))
+	if calls != 2 || page2Cursor != "m2" || len(items) != 3 {
+		t.Fatalf("calls=%d page2cursor=%q items=%d; want 2, m2, 3", calls, page2Cursor, len(items))
 	}
 }
 
@@ -263,8 +361,8 @@ func TestPullFiltersByFolder(t *testing.T) {
 			{"id":"out","start_time_ms":3,"end_time_ms":4,"title":"drop","folders":["Other"],"transcript":{"text":"D"}}
 		]}`), nil
 	})
-
-	items, err := c.Pull(context.Background(), srcCfg("ACME"), existingLatest{}, nil)
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	items, err := c.Pull(context.Background(), srcCfg("ACME"), existingLatest{}, cur)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,8 +380,8 @@ func TestPullSkipsActiveAndEmptyTranscript(t *testing.T) {
 			{"id":"good","start_time_ms":5,"end_time_ms":6,"title":"done","transcript":{"text":"G"}}
 		]}`), nil
 	})
-
-	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, nil)
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	items, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,12 +390,13 @@ func TestPullSkipsActiveAndEmptyTranscript(t *testing.T) {
 	}
 }
 
-// A non-200 response fails the pull (the run records it; retry is the user's job).
+// A non-200 response fails the pull.
 func TestPullErrorsOnNon200(t *testing.T) {
 	c := testConn(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 429, Status: "429 Too Many Requests", Body: io.NopCloser(strings.NewReader("rate limited")), Header: make(http.Header)}, nil
 	})
-	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, nil); err == nil {
+	cur := &fakeCursor{val: liveCursor(time.UnixMilli(0))}
+	if _, err := c.Pull(context.Background(), srcCfg(""), existingLatest{}, cur); err == nil {
 		t.Fatal("want error on 429, got nil")
 	}
 }
@@ -306,7 +405,7 @@ func TestPullErrorsOnNon200(t *testing.T) {
 func TestPullRejectsWrongFetchParams(t *testing.T) {
 	c := testConn(func(r *http.Request) (*http.Response, error) { return okJSON(`{}`), nil })
 	cfg := api.SourceConfig{Key: "k", Type: sourceType, FetchParams: "not-a-config"}
-	if _, err := c.Pull(context.Background(), cfg, existingLatest{}, nil); err == nil {
+	if _, err := c.Pull(context.Background(), cfg, existingLatest{}, &fakeCursor{}); err == nil {
 		t.Fatal("want error for wrong FetchParams type")
 	}
 }

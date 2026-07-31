@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/psuijk/silt/internal/api"
@@ -55,6 +56,7 @@ type config struct {
 type Connector struct {
 	http   *http.Client
 	tokens TokenSource
+	now    func() time.Time // injectable clock (nil = time.Now); set in tests for deterministic windows
 }
 
 // New builds a Connector with its injected transport + token source. A nil client
@@ -99,56 +101,146 @@ const baseURL = "https://api.read.ai"
 
 var _ api.Connector = Connector{} // compile-time proof Connector satisfies the seam
 
-// Pull returns the meetings that are new for this source since the last run (§4.1).
-// Detection is date-based (§4.3): everything that STARTED after the newest meeting
-// already indexed (existing.Latest()) — a server-side start_time_ms.gt filter — so
-// no cursor is persisted (the index is the bookmark; the Cursor param is ignored).
-// The Read.ai list is newest-first and cursor-paginated; we walk every page.
-func (c Connector) Pull(ctx context.Context, cfg api.SourceConfig, existing api.Existing, _ api.Cursor) ([]api.RawContent, error) {
+// backfillWindow (Δ) is one ascending backfill step (0019). With per-page token
+// refresh the window bounds fetch time, not token life — it is the checkpoint /
+// buffering granularity, so a coarse 30 days keeps window count low.
+const backfillWindow = 30 * 24 * time.Hour
+
+// cursor encodings (0019): the opaque per-source cursor carries the backfill state.
+const (
+	cursorBackfillPrefix = "bf:"   // "bf:<ms>"   → backfilling; next window starts at <ms>
+	cursorLivePrefix     = "live:" // "live:<ms>" → caught up; <ms> is the steady-state floor
+)
+
+// Pull returns one unit of new content and advances the cursor (§4.1, 0019). Its mode
+// is driven by the cursor:
+//   - FRESH ("")      → begin: `since` present → backfill from it; else no history
+//     (floor at now, straight to live).
+//   - BACKFILL        → fetch ONE ascending window [frontier, frontier+Δ); advance the
+//     cursor to the next window, or flip to `live` on catch-up. The engine loops Pull
+//     (0019), writing + saving the cursor per window, so a big history load is
+//     incremental and resumable.
+//   - LIVE            → steady-state: index-derived `.gt Latest()`; the cursor's floor
+//     only guards the still-empty index from an unbounded scan. Cursor unchanged.
+//
+// The Read.ai list is newest-first and page-cursor-paginated within a query; fetchAll
+// walks every page.
+func (c Connector) Pull(ctx context.Context, cfg api.SourceConfig, existing api.Existing, cursor api.Cursor) ([]api.RawContent, error) {
 	params, ok := cfg.FetchParams.(config)
 	if !ok {
 		return nil, fmt.Errorf("readai: unexpected fetch params %T (want config)", cfg.FetchParams)
 	}
-	token, err := c.tokens.Token(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("readai: token: %w", err)
-	}
+	now := c.clock()
 
-	// Base query, carried across pages: transcripts inline, max page size (10), and
-	// the date filter when we already hold something for this source.
 	q := url.Values{}
 	q.Set("limit", "10")
 	q.Add("expand[]", "transcript")
-	// Date floor. After the first run the watermark (Latest) drives detection with a
-	// strict `.gt`. On the FIRST run (no watermark) an optional `since` bounds how far
-	// back to fetch — the ONLY server-side narrowing Read.ai offers (there is no folder
-	// filter), so without it the first run scans the entire account and can outlive a
-	// static token. Latest wins once it exists (it is always >= since).
-	if latest, ok := existing.Latest(); ok {
-		q.Set("start_time_ms.gt", strconv.FormatInt(latest.UnixMilli(), 10))
-	} else if !params.Since.IsZero() {
-		q.Set("start_time_ms.gte", strconv.FormatInt(params.Since.UnixMilli(), 10))
+
+	mode, marker := parseCursor(cursor.Get())
+
+	// FRESH: pick a starting point.
+	if mode == modeFresh {
+		if !params.Since.IsZero() && params.Since.Before(now) {
+			mode, marker = modeBackfill, params.Since // backfill history from `since`
+		} else {
+			mode, marker = modeLive, now // no history wanted → floor at now
+			cursor.Set(liveCursor(now))  // record it so we don't rescan next run
+		}
 	}
 
+	// LIVE (steady-state): the index is the bookmark; the floor only matters until the
+	// first item is indexed (else `.gt` an empty Latest would scan everything).
+	if mode == modeLive {
+		gt := marker
+		if latest, ok := existing.Latest(); ok && latest.After(marker) {
+			gt = latest
+		}
+		q.Set("start_time_ms.gt", strconv.FormatInt(gt.UnixMilli(), 10))
+		return c.fetchAll(ctx, q, params.Folder)
+	}
+
+	// BACKFILL: one ascending window; then advance the cursor (more history) or flip to
+	// live (caught up). Window end past `now` means we've reached the present.
+	windowEnd := marker.Add(backfillWindow)
+	q.Set("start_time_ms.gte", strconv.FormatInt(marker.UnixMilli(), 10))
+	q.Set("start_time_ms.lt", strconv.FormatInt(windowEnd.UnixMilli(), 10))
+	items, err := c.fetchAll(ctx, q, params.Folder)
+	if err != nil {
+		return nil, err
+	}
+	if windowEnd.Before(now) {
+		cursor.Set(backfillCursor(windowEnd)) // more history to walk
+	} else {
+		cursor.Set(liveCursor(now)) // reached the present → steady-state next
+	}
+	return items, nil
+}
+
+// fetchAll pages through every result of one query (newest-first within the query),
+// fetching a fresh Bearer per page so a long walk survives token expiry.
+func (c Connector) fetchAll(ctx context.Context, q url.Values, folder string) ([]api.RawContent, error) {
 	var out []api.RawContent
 	for {
+		token, err := c.tokens.Token(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("readai: token: %w", err)
+		}
 		page, err := c.fetchPage(ctx, token, q)
 		if err != nil {
 			return nil, err
 		}
 		for _, m := range page.Data {
-			if rc, keep := m.toRawContent(params.Folder); keep {
+			if rc, keep := m.toRawContent(folder); keep {
 				out = append(out, rc)
 			}
 		}
 		// Stop at the last page; the empty-data guard prevents a spin if the API ever
-		// reports has_more with nothing to advance the cursor past.
+		// reports has_more with nothing to advance the page cursor past.
 		if !page.HasMore || len(page.Data) == 0 {
 			return out, nil
 		}
-		// Cursor-based pagination: continue after the last meeting on this page.
-		q.Set("cursor", page.Data[len(page.Data)-1].ID)
+		q.Set("cursor", page.Data[len(page.Data)-1].ID) // page cursor: after this meeting
 	}
+}
+
+// clock is the connector's notion of "now" — time.Now by default, overridable in
+// tests so window boundaries are deterministic.
+func (c Connector) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+type cursorMode int
+
+const (
+	modeFresh cursorMode = iota
+	modeBackfill
+	modeLive
+)
+
+// parseCursor decodes the opaque cursor into a mode + its timestamp (0019). An empty
+// or unrecognized value is FRESH — safe, since re-deriving just re-backfills (idempotent).
+func parseCursor(s string) (cursorMode, time.Time) {
+	if rest, ok := strings.CutPrefix(s, cursorBackfillPrefix); ok {
+		if ms, err := strconv.ParseInt(rest, 10, 64); err == nil {
+			return modeBackfill, time.UnixMilli(ms).UTC()
+		}
+	}
+	if rest, ok := strings.CutPrefix(s, cursorLivePrefix); ok {
+		if ms, err := strconv.ParseInt(rest, 10, 64); err == nil {
+			return modeLive, time.UnixMilli(ms).UTC()
+		}
+	}
+	return modeFresh, time.Time{}
+}
+
+func backfillCursor(t time.Time) string {
+	return cursorBackfillPrefix + strconv.FormatInt(t.UnixMilli(), 10)
+}
+func liveCursor(t time.Time) string {
+	return cursorLivePrefix + strconv.FormatInt(t.UnixMilli(), 10)
 }
 
 // fetchPage does one authenticated GET /v1/meetings and decodes the list envelope.
