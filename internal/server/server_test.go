@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -15,11 +16,21 @@ import (
 // fakeEngine records the projects it's asked to run; it can emit progress via
 // onRun and block on release so tests can observe concurrency.
 type fakeEngine struct {
-	mu      sync.Mutex
-	calls   []string
-	entered chan string                 // receives project id when Run is entered (optional)
-	release chan struct{}               // Run returns once this is closed (optional)
-	onRun   func(sink api.ProgressSink) // optional progress emission
+	mu         sync.Mutex
+	calls      []string
+	entered    chan string                 // receives project id when Run is entered (optional)
+	release    chan struct{}               // Run returns once this is closed (optional)
+	onRun      func(sink api.ProgressSink) // optional progress emission
+	payloadErr error                       // if set, Payload returns it
+}
+
+// Payload echoes the project id (or the configured error) so the handler test can
+// assert the id came off the path and the body/headers are wired.
+func (e *fakeEngine) Payload(project string) (string, error) {
+	if e.payloadErr != nil {
+		return "", e.payloadErr
+	}
+	return "PAYLOAD:" + project, nil
 }
 
 func (e *fakeEngine) Run(_ context.Context, project string, _ []string, _ bool, sink api.ProgressSink) (api.RunReport, error) {
@@ -180,5 +191,38 @@ func TestHandleUpdateAllReturnsRunIDs(t *testing.T) {
 	}
 	if len(resp.RunIDs) != 2 {
 		t.Fatalf("got %d runIds, want 2", len(resp.RunIDs))
+	}
+}
+
+// GET /payload/{project} returns the composed manifest as text/markdown, with the
+// project id taken from the path.
+func TestHandlePayloadReturnsManifest(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+
+	req := httptest.NewRequest(http.MethodGet, "/payload/axiom", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	if body := rec.Body.String(); body != "PAYLOAD:axiom" {
+		t.Fatalf("body = %q, want PAYLOAD:axiom (project from path)", body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/markdown; charset=utf-8" {
+		t.Fatalf("content-type = %q, want text/markdown; charset=utf-8", ct)
+	}
+}
+
+// A compose error surfaces as 500 (not a panic or empty 200).
+func TestHandlePayloadErrorIs500(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{payloadErr: errors.New("boom")}, fakeProjects{})
+
+	req := httptest.NewRequest(http.MethodGet, "/payload/axiom", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", rec.Code)
 	}
 }

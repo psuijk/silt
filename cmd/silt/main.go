@@ -20,6 +20,7 @@ import (
 	"github.com/psuijk/silt/internal/config"
 	"github.com/psuijk/silt/internal/connectors/readai"
 	"github.com/psuijk/silt/internal/core"
+	"github.com/psuijk/silt/internal/manifests"
 	"github.com/psuijk/silt/internal/server"
 	"github.com/psuijk/silt/internal/store/sqlite"
 )
@@ -57,6 +58,11 @@ func main() {
 	connectors := api.NewRegistry[api.Connector]()
 	transformers := api.NewRegistry[api.Transformer]()
 
+	// Manifest writers: the payload format(s) (§4.4). markdown_manifest is the v1
+	// built-in; alternates (e.g. a JSON manifest) register here too.
+	manifestWriters := api.NewRegistry[api.ManifestWriter]()
+	manifestWriters.Register(manifests.Markdown{}.Name(), manifests.Markdown{})
+
 	// readai — the Read.ai connector (M1). Credentials come from env, not project.yml
 	// (§10, secrets); the token source is chosen in buildReadaiTokenSource.
 	readaiTokens, err := buildReadaiTokenSource(*dbPath)
@@ -70,7 +76,7 @@ func main() {
 	// real per-type limit config exists.
 	limiter := core.NewLimiter(nil, 4)
 
-	engine := core.NewEngine(store, blobs.Local{}, connectors, transformers, limiter)
+	engine := core.NewEngine(store, blobs.Local{}, connectors, transformers, manifestWriters, limiter)
 
 	// --- the serve adapter + its HTTP router ---
 	srv := server.New(ctx, engine, store)

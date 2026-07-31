@@ -19,6 +19,7 @@ type Engine struct {
 	blobs        api.Blobs
 	connectors   *api.Registry[api.Connector]
 	transformers *api.Registry[api.Transformer]
+	manifests    *api.Registry[api.ManifestWriter]
 	resolver     PathResolver
 	limiter      *Limiter
 }
@@ -33,6 +34,7 @@ func NewEngine(
 	blobs api.Blobs,
 	connectors *api.Registry[api.Connector],
 	transformers *api.Registry[api.Transformer],
+	manifests *api.Registry[api.ManifestWriter],
 	limiter *Limiter,
 ) *Engine {
 	return &Engine{
@@ -40,6 +42,7 @@ func NewEngine(
 		blobs:        blobs,
 		connectors:   connectors,
 		transformers: transformers,
+		manifests:    manifests,
 		limiter:      limiter,
 	}
 }
@@ -78,6 +81,43 @@ func (e *Engine) Run(ctx context.Context, project string, sources []string, dryR
 		return report, err
 	}
 	return report, nil
+}
+
+// Payload composes a project's manifest ON DEMAND (0011) — it is a query result, not
+// a per-run artifact, so nothing accumulates. It loads the project's output config
+// (writer + window), reads the matching index rows (ArtifactRef pointers, never
+// content), rewrites their paths vault-relative (the writer's input contract), and
+// renders via the configured ManifestWriter. Read-only; safe to call any time.
+func (e *Engine) Payload(project string) (string, error) {
+	cfg, err := e.store.LoadConfig(project)
+	if err != nil {
+		return "", err
+	}
+	proj, err := e.store.Project(project) // vault path → make artifact paths relative to it
+	if err != nil {
+		return "", err
+	}
+	refs, err := e.store.ArtifactsForWindow(project, cfg.Output.Window)
+	if err != nil {
+		return "", err
+	}
+	// Index paths are absolute (under vault/raw/); the manifest points at vault-relative
+	// paths ("raw/…"). Best-effort: an unrelatable path is left as-is rather than failing.
+	for i := range refs {
+		if rel, err := filepath.Rel(proj.VaultPath, refs[i].Path); err == nil {
+			refs[i].Path = filepath.ToSlash(rel)
+		}
+	}
+
+	format := cfg.Output.Format
+	if format == "" {
+		format = "markdown_manifest" // default writer when a project omits output.format
+	}
+	w, ok := e.manifests.Get(format)
+	if !ok {
+		return "", fmt.Errorf("no manifest writer registered for %q", format)
+	}
+	return w.Render(refs, cfg.Output)
 }
 
 // run is the per-pass state threaded through the folder walk, so the walk and the
