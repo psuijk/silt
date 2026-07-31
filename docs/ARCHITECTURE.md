@@ -230,7 +230,13 @@ from what you already hold_, so each connector answers it inside `Pull`.
 
 - **Date-based** (Read.ai, Jira): new = everything after the latest item already
   held. `existing.Latest()` gives that; the connector queries its API for anything
-  newer. **No persisted state** — the index _is_ the bookmark.
+  newer. **No persisted state in steady-state** — the index _is_ the bookmark.
+  _Exception — deep historical backfill (0019):_ a first-time source backfills from a
+  `since` date in ascending, bounded time-windows, and stores its window **frontier**
+  in the cursor (the index can't express "how far back have I filled" for a
+  newest-first source). Once caught up (`live`), detection reverts to index-derived
+  `.gt Latest()`. This also makes the run loop **iterate `Pull`** per source until the
+  cursor stops advancing (§8.1) — steady-state remains a single `Pull`.
 - **Content-hash** (a hand-dropped `.md`, or any source with no cursor): changed =
   `!existing.HasHash(hashOfFetched)`, against the source hash (§6.1). **No persisted
   state.**
@@ -593,10 +599,12 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
             conn := connectors.Get(source.Type); source.FetchParams = conn.ParseConfig(source.RawConfig)  // connector's fetch params
             existing := store.ExistingFor(project, source.Key)   // index view, scoped by source_key
             cursor   := store.CursorFor(project, source.Key)     // opaque; token connectors only
-            news, err := conn.Pull(ctx, source, existing, cursor)  // DETECTION inside Pull; reads source.FetchParams
-            if err != nil: report.Fail(source, err); continue    // source-level isolation; run continues
-            if dryRun: report.Plan(source, news); continue
-            for item in news:                    // ITEM pipeline = FIXED stages (recognized, not pluggable, §8.2)
+            for {                                // PULL LOOP (0019): one pass for steady-state; one per window for backfill
+              before := cursor.Get()
+              news, err := conn.Pull(ctx, source, existing, cursor)  // DETECTION inside Pull; reads source.FetchParams
+              if err != nil: report.Fail(source, err); break     // source-level isolation; run continues
+              if dryRun: report.Plan(source, news); break        // plan ONE window; no write, no cursor advance
+              for item in news:                  // ITEM pipeline = FIXED stages (recognized, not pluggable, §8.2)
                 content := item                                  // fetched (pre-transform) bytes
                 if t := transformFor(source, fctx); t != nil:    // source transform, else folder default (fctx)
                     if retain(source, fctx): cacheFetched(source, item)       // cache pre-transform bytes FIRST (§6.2/0007)
@@ -605,7 +613,8 @@ Engine.Run(ctx, project, sources?, dryRun?) -> RunReport:
                 path := resolver.Resolve(rawRoot, source.Dest, source.NameTemplate, in)   // §6.2 (one stable path per item)
                 writeFile(path, content)                          // atomic overwrite; content = transform output, else fetched bytes
                 store.PutRawArtifact(...source.Key, srcHash=hash(item), occurredAt...)  // UPSERT (project, source_key, source_id); bumps Seq (0015)
-            if cursor.Changed(): store.SaveCursor(project, source.Key, cursor.Get())  // token connectors only
+              if cursor.Get() == before: break   // cursor static → steady-state, or backfill caught up
+              store.SaveCursor(project, source.Key, cursor.Get())  // checkpoint each advanced window → resumable (0019)
             report.Ok(source, len(news))
         folder.finalize(fctx)                    // FOLDER finalize — reserved: retention prune vs complete new state (no-op v1)
 

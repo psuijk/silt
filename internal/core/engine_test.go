@@ -110,6 +110,30 @@ func (c signalConn) Pull(context.Context, api.SourceConfig, api.Existing, api.Cu
 	return nil, nil
 }
 
+// windowConn models a backfilling connector: each Pull advances the cursor to the
+// next step and returns that step's item; once the steps run out it returns nothing
+// and does NOT advance, so the engine's loop stops. Proves the loop checkpoints per
+// window and doesn't reprocess.
+type windowConn struct {
+	typ   string
+	steps []struct{ cursor, item string }
+	call  int // steps consumed
+	pulls int // total Pull invocations (incl. the terminal no-advance one)
+}
+
+func (c *windowConn) Type() string                     { return c.typ }
+func (*windowConn) ParseConfig(yaml.Node) (any, error) { return nil, nil }
+func (c *windowConn) Pull(_ context.Context, _ api.SourceConfig, _ api.Existing, cur api.Cursor) ([]api.RawContent, error) {
+	c.pulls++
+	if c.call >= len(c.steps) {
+		return nil, nil // no more windows → cursor unchanged → loop stops
+	}
+	s := c.steps[c.call]
+	c.call++
+	cur.Set(s.cursor)
+	return []api.RawContent{{SourceID: s.item, Ext: "md", Bytes: []byte(s.item)}}, nil
+}
+
 // --- harness ---------------------------------------------------------------
 
 // newEngine builds an engine with a permissive limiter (high default) so the run
@@ -360,13 +384,10 @@ func TestRunDryRunWritesNothing(t *testing.T) {
 	}
 }
 
+// A single Pull that advances the cursor is saved after its items are written.
 func TestRunSavesCursorWhenChanged(t *testing.T) {
 	store, blobs := newFakes(oneSourceCfg(nil))
-	conn := fakeConn{
-		typ:    "fake",
-		items:  []api.RawContent{{SourceID: "a", Ext: "md", Bytes: []byte("A")}},
-		onPull: func(c api.Cursor) { c.Set("tok-1") },
-	}
+	conn := &windowConn{typ: "fake", steps: []struct{ cursor, item string }{{"tok-1", "a"}}}
 	e := newEngine(store, blobs, []api.Connector{conn}, nil)
 
 	if _, err := e.Run(context.Background(), "p", nil, false, &recSink{}); err != nil {
@@ -374,6 +395,35 @@ func TestRunSavesCursorWhenChanged(t *testing.T) {
 	}
 	if store.saved["s1"] != "tok-1" {
 		t.Errorf("cursor = %q, want tok-1 saved after items written", store.saved["s1"])
+	}
+}
+
+// The engine LOOPS Pull while the cursor keeps advancing (backfill windows): each
+// window's items are written and the cursor saved, exactly once, until Pull stops
+// advancing — no reprocessing.
+func TestRunLoopsBackfillWindows(t *testing.T) {
+	store, blobs := newFakes(oneSourceCfg(nil))
+	conn := &windowConn{typ: "fake", steps: []struct{ cursor, item string }{
+		{"bf:1", "a"}, {"bf:2", "b"}, {"live:3", "c"},
+	}}
+	e := newEngine(store, blobs, []api.Connector{conn}, nil)
+
+	report, err := e.Run(context.Background(), "p", nil, false, &recSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := report.Sources[0]
+	if sr.Pulled != 3 || sr.Written != 3 {
+		t.Fatalf("report = %+v; want Pulled 3, Written 3 (one per window, no reprocess)", sr)
+	}
+	if conn.pulls != 4 { // 3 advancing windows + 1 terminal no-advance Pull
+		t.Fatalf("Pull called %d times, want 4", conn.pulls)
+	}
+	if store.saved["s1"] != "live:3" {
+		t.Fatalf("final cursor = %q, want live:3", store.saved["s1"])
+	}
+	if len(store.puts) != 3 {
+		t.Fatalf("indexed %d artifacts, want 3 (a,b,c once each)", len(store.puts))
 	}
 }
 

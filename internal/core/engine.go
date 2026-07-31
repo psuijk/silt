@@ -194,37 +194,57 @@ func (e *Engine) runSource(ctx context.Context, r *run, fctx folderCtx, src api.
 		return
 	}
 
-	// PER-SOURCE-TYPE rate gate (§8.2): block until this API's budget has a free
-	// slot, so many concurrent runs can't breach an external API's rate limit. The
-	// slot is held only across Pull (the API call), not the local write/index work.
-	release, err := e.limiter.Acquire(ctx, src.Type)
-	if err != nil {
-		sr.Errors = append(sr.Errors, fmt.Sprintf("rate gate: %v", err))
-		return
-	}
-	// DETECTION lives inside Pull; the loop just writes what comes back (§8.1).
-	news, err := conn.Pull(ctx, src, existing, cursor)
-	release()
-	if err != nil {
-		sr.Errors = append(sr.Errors, fmt.Sprintf("pull: %v", err))
-		return
-	}
-	sr.Pulled = len(news)
+	// PULL LOOP (0019). Most connectors run once (steady-state, cursor static); a
+	// source doing deep backfill returns one ascending window per Pull and advances
+	// the cursor, so we loop — writing items and saving the cursor after EACH window —
+	// until Pull stops advancing it (steady-state, or backfill caught up). Checkpointing
+	// per window makes a big history load incremental and resumable: a crashed run just
+	// re-detects next time from the last saved frontier (§4.3/§8.1).
+	for windows := 0; ; windows++ {
+		if windows >= maxPullWindows { // backstop against a non-advancing-cursor bug
+			sr.Errors = append(sr.Errors, fmt.Sprintf("pull loop exceeded %d windows — aborting", maxPullWindows))
+			return
+		}
+		before := cursor.Get()
 
-	if r.dryRun {
-		return // plan only: nothing written, cursor not advanced
-	}
+		// Per-source-type rate gate (§8.2): held only across Pull (the API call), and
+		// re-acquired per window so concurrent runs can interleave between windows.
+		release, err := e.limiter.Acquire(ctx, src.Type)
+		if err != nil {
+			sr.Errors = append(sr.Errors, fmt.Sprintf("rate gate: %v", err))
+			return
+		}
+		news, err := conn.Pull(ctx, src, existing, cursor) // DETECTION lives in Pull
+		release()
+		if err != nil {
+			sr.Errors = append(sr.Errors, fmt.Sprintf("pull: %v", err))
+			return
+		}
+		sr.Pulled += len(news)
 
-	e.applyItems(ctx, r, fctx, src, news, &sr) // item pipeline (next increment)
+		if r.dryRun {
+			return // plan one window only: nothing written, cursor not advanced
+		}
 
-	// token connectors only: persist the cursor AFTER items are written, and only
-	// if it changed — a crash before here just re-detects next run (§4.3/§8.1).
-	if cursor.Changed() {
+		e.applyItems(ctx, r, fctx, src, news, &sr) // item pipeline
+
+		// Continue only if this Pull ADVANCED the cursor (more backfill to do); persist
+		// each advance so the next run resumes from it. Value comparison, not Changed(),
+		// because Changed() is against load-time and never resets across iterations.
+		if cursor.Get() == before {
+			return // cursor static → steady-state, or backfill complete
+		}
 		if err := e.store.SaveCursor(r.project, src.Key, cursor.Get()); err != nil {
 			sr.Errors = append(sr.Errors, fmt.Sprintf("save cursor: %v", err))
+			return
 		}
 	}
 }
+
+// maxPullWindows bounds the Pull loop — a backstop against a connector bug that keeps
+// advancing the cursor without converging. ~10k windows is >200 years of 30-day
+// backfill, far beyond any real source.
+const maxPullWindows = 10000
 
 // applyItems runs the fixed per-item pipeline for each pulled item (§8.1). A per-item
 // failure (e.g. a transform error) fails only that item — no raw/ artifact is written
