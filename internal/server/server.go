@@ -19,9 +19,11 @@ type engine interface {
 	Payload(project string) (string, error)
 }
 
-// projects is the slice of the Store the server needs for update-all.
-type projects interface {
+// projectStore is the slice of the Store the server needs: list the registry
+// (update-all, the projects list) and read one project's config (its sources).
+type projectStore interface {
 	ListProjects() ([]api.Project, error)
+	LoadConfig(project string) (api.ProjectConfig, error)
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -32,7 +34,7 @@ type projects interface {
 type Server struct {
 	ctx    context.Context
 	engine engine
-	store  projects
+	store  projectStore
 	hub    *hub
 	mux    *http.ServeMux
 	wg     sync.WaitGroup
@@ -40,15 +42,17 @@ type Server struct {
 
 // New wires the server. ctx is the server's lifetime — cancelling it asks in-flight
 // runs to stop (then Wait drains them). It owns a fresh hub.
-func New(ctx context.Context, e engine, store projects) *Server {
+func New(ctx context.Context, e engine, store projectStore) *Server {
 	s := &Server{ctx: ctx, engine: e, store: store, hub: newHub(), mux: http.NewServeMux()}
 	s.routes()
 	return s
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate) // one project
-	s.mux.HandleFunc("POST /update", s.handleUpdateAll)        // all projects (omit id)
+	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
+	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
+	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
+	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 }
@@ -105,6 +109,53 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, map[string][]string{"runIds": ids})
+}
+
+// projectJSON / sourceJSON are the read-model the UI consumes — deliberately small
+// and stable, decoupled from the internal api structs.
+type projectJSON struct {
+	ID        string `json:"id"`
+	VaultPath string `json:"vaultPath"`
+}
+
+type sourceJSON struct {
+	Key  string `json:"key"`
+	Type string `json:"type"`
+	Dest string `json:"dest"`
+}
+
+type projectDetailJSON struct {
+	ID      string       `json:"id"`
+	Sources []sourceJSON `json:"sources"`
+}
+
+// handleListProjects returns the registry (GET /projects) — the UI's project list.
+func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
+	ps, err := s.store.ListProjects()
+	if err != nil {
+		http.Error(w, "projects: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]projectJSON, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, projectJSON{ID: p.ID, VaultPath: p.VaultPath})
+	}
+	writeJSON(w, out)
+}
+
+// handleGetProject returns one project's id + its flattened source list (GET
+// /projects/{project}) — what the UI shows as a project's rows.
+func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.LoadConfig(r.PathValue("project"))
+	if err != nil {
+		http.Error(w, "project: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := projectDetailJSON{ID: cfg.ID, Sources: []sourceJSON{}}
+	for _, sc := range cfg.Sources() {
+		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest})
+	}
+	writeJSON(w, out)
 }
 
 // handlePayload composes and returns a project's manifest on demand (GET
