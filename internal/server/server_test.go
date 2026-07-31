@@ -87,6 +87,8 @@ func (f fakeProjects) LastRun(string) (time.Time, bool, error) {
 	return f.lastRun, f.lastRunOK, nil
 }
 
+func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
+
 // --- orchestration ---------------------------------------------------------
 
 // trigger mints a runID and runs the engine with a sink stamped for (project,

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/psuijk/silt/internal/api"
+	"gopkg.in/yaml.v3"
 )
 
 // engine is the consumer-side view of *core.Engine the server needs — declared
@@ -29,6 +30,7 @@ type projectStore interface {
 	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
 	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
 	LastRun(project string) (time.Time, bool, error)                       // "last updated"
+	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -57,6 +59,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
 	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
 	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
+	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
@@ -213,6 +216,68 @@ func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
 		out = append(out, artifactJSON{Path: path, Title: ref.Title, Type: ref.SourceType, Date: when.Format("2006-01-02")})
 	}
 	writeJSON(w, out)
+}
+
+// handleAddSource adds a readai source to a project's config (POST /projects/{project}/
+// sources) and persists it (0013). v1: readai only, minimal validation. The connector's
+// own params (folder/since) go into the `config:` block; the source lands in the `dest`
+// folder, reusing that folder's layout if it already exists.
+func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
+	project := r.PathValue("project")
+	var req struct {
+		Key    string `json:"key"`
+		Dest   string `json:"dest"`
+		Folder string `json:"folder"`
+		Since  string `json:"since"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" || req.Dest == "" {
+		http.Error(w, `add source: body must be {"key":"…","dest":"…","folder"?,"since"?}`, http.StatusBadRequest)
+		return
+	}
+	cfg, err := s.store.LoadConfig(project)
+	if err != nil {
+		http.Error(w, "add source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// the connector's config: block (folder/since), kept as a yaml.Node for ParseConfig.
+	block := map[string]string{}
+	if req.Folder != "" {
+		block["folder"] = req.Folder
+	}
+	if req.Since != "" {
+		block["since"] = req.Since
+	}
+	var raw yaml.Node
+	if err := raw.Encode(block); err != nil {
+		http.Error(w, "add source: encode config: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	src := api.SourceConfig{Key: req.Key, Type: "readai", Dest: req.Dest, RawConfig: raw}
+	addSourceToFolder(&cfg.Raw, req.Dest, src)
+
+	if err := s.store.SaveConfig(project, cfg); err != nil {
+		http.Error(w, "add source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+// addSourceToFolder places src under the dest folder block, creating it if absent.
+// The source inherits the folder's layout (NameTemplate); a new folder defaults to a
+// date-organized layout suited to readai transcripts.
+func addSourceToFolder(root *api.FolderConfig, dest string, src api.SourceConfig) {
+	for i := range root.Folders {
+		if root.Folders[i].Name == dest {
+			src.NameTemplate = root.Folders[i].NameTemplate
+			root.Folders[i].Sources = append(root.Folders[i].Sources, src)
+			return
+		}
+	}
+	src.NameTemplate = "{date:2006-01}/{source_id}.{ext}"
+	root.Folders = append(root.Folders, api.FolderConfig{
+		Name: dest, NameTemplate: src.NameTemplate, Sources: []api.SourceConfig{src},
+	})
 }
 
 // handlePayload composes and returns a project's manifest on demand (GET
