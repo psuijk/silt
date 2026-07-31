@@ -59,6 +59,8 @@ type fakeProjects struct {
 	ids       []string
 	sources   []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
 	artifacts []api.ArtifactRef  // returned by ArtifactsForWindow (for the artifacts handler)
+	lastRun   time.Time          // returned by LastRun
+	lastRunOK bool
 }
 
 func (f fakeProjects) ListProjects() ([]api.Project, error) {
@@ -79,6 +81,10 @@ func (f fakeProjects) Project(id string) (api.Project, error) {
 
 func (f fakeProjects) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
 	return f.artifacts, nil
+}
+
+func (f fakeProjects) LastRun(string) (time.Time, bool, error) {
+	return f.lastRun, f.lastRunOK, nil
 }
 
 // --- orchestration ---------------------------------------------------------

@@ -15,8 +15,9 @@ import (
 type eventKind int
 
 const (
-	kindStarted  eventKind = iota // a source's unit of work is about to run
-	kindFinished                  // that source finished (counts + errors in Report)
+	kindStarted     eventKind = iota // a source's unit of work is about to run
+	kindFinished                     // that source finished (counts + errors in Report)
+	kindRunFinished                  // the whole run completed (all sources done) — UI idle signal
 )
 
 // event is one progress signal, carrying the run identity the engine lacks. The

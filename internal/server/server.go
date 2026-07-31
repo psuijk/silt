@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/psuijk/silt/internal/api"
 )
@@ -27,6 +28,7 @@ type projectStore interface {
 	LoadConfig(project string) (api.ProjectConfig, error)
 	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
 	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
+	LastRun(project string) (time.Time, bool, error)                       // "last updated"
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -74,6 +76,9 @@ func (s *Server) trigger(project string) string {
 	sink := s.hub.sinkFor(project, runID)
 	s.wg.Go(func() {
 		s.engine.Run(s.ctx, project, nil, false, sink) // whole project; failure is isolated in the report
+		// Run-level done signal so the UI can flip a project updating→idle (per-source
+		// events alone can't tell "all sources finished" without knowing the count).
+		s.hub.publish(event{ProjectID: project, RunID: runID, Kind: kindRunFinished})
 	})
 	return runID
 }
@@ -120,6 +125,16 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 type projectJSON struct {
 	ID        string `json:"id"`
 	VaultPath string `json:"vaultPath"`
+	UpdatedAt string `json:"updatedAt"` // last run's date (YYYY-MM-DD), "" if never run
+}
+
+// lastUpdated formats a project's most recent run date for the UI ("" if never run).
+func (s *Server) lastUpdated(project string) string {
+	t, ok, err := s.store.LastRun(project)
+	if err != nil || !ok {
+		return ""
+	}
+	return t.Format("2006-01-02")
 }
 
 type sourceJSON struct {
@@ -129,8 +144,9 @@ type sourceJSON struct {
 }
 
 type projectDetailJSON struct {
-	ID      string       `json:"id"`
-	Sources []sourceJSON `json:"sources"`
+	ID        string       `json:"id"`
+	UpdatedAt string       `json:"updatedAt"`
+	Sources   []sourceJSON `json:"sources"`
 }
 
 // handleListProjects returns the registry (GET /projects) — the UI's project list.
@@ -142,7 +158,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
 	}
 	out := make([]projectJSON, 0, len(ps))
 	for _, p := range ps {
-		out = append(out, projectJSON{ID: p.ID, VaultPath: p.VaultPath})
+		out = append(out, projectJSON{ID: p.ID, VaultPath: p.VaultPath, UpdatedAt: s.lastUpdated(p.ID)})
 	}
 	writeJSON(w, out)
 }
@@ -155,7 +171,7 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "project: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	out := projectDetailJSON{ID: cfg.ID, Sources: []sourceJSON{}}
+	out := projectDetailJSON{ID: cfg.ID, UpdatedAt: s.lastUpdated(cfg.ID), Sources: []sourceJSON{}}
 	for _, sc := range cfg.Sources() {
 		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest})
 	}
