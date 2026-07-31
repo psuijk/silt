@@ -225,14 +225,17 @@ func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 	project := r.PathValue("project")
 	var req struct {
-		Key    string `json:"key"`
-		Dest   string `json:"dest"`
-		Folder string `json:"folder"`
-		Since  string `json:"since"`
+		Key    string            `json:"key"`
+		Dest   string            `json:"dest"`
+		Type   string            `json:"type"`
+		Config map[string]string `json:"config"` // the connector's own config: block
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" || req.Dest == "" {
-		http.Error(w, `add source: body must be {"key":"…","dest":"…","folder"?,"since"?}`, http.StatusBadRequest)
+		http.Error(w, `add source: body must be {"key":"…","dest":"…","type":"…","config":{…}}`, http.StatusBadRequest)
 		return
+	}
+	if req.Type == "" {
+		req.Type = "readai"
 	}
 	cfg, err := s.store.LoadConfig(project)
 	if err != nil {
@@ -240,20 +243,17 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// the connector's config: block (folder/since), kept as a yaml.Node for ParseConfig.
-	block := map[string]string{}
-	if req.Folder != "" {
-		block["folder"] = req.Folder
-	}
-	if req.Since != "" {
-		block["since"] = req.Since
-	}
+	// The connector's config: block, kept as a yaml.Node for its own ParseConfig — the
+	// server stays connector-agnostic (it never decodes the block itself). Empty config
+	// leaves a zero node, which ParseConfig treats as "no config".
 	var raw yaml.Node
-	if err := raw.Encode(block); err != nil {
-		http.Error(w, "add source: encode config: "+err.Error(), http.StatusInternalServerError)
-		return
+	if len(req.Config) > 0 {
+		if err := raw.Encode(req.Config); err != nil {
+			http.Error(w, "add source: encode config: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
-	src := api.SourceConfig{Key: req.Key, Type: "readai", Dest: req.Dest, RawConfig: raw}
+	src := api.SourceConfig{Key: req.Key, Type: req.Type, Dest: req.Dest, RawConfig: raw}
 	addSourceToFolder(&cfg.Raw, req.Dest, src)
 
 	if err := s.store.SaveConfig(project, cfg); err != nil {
