@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"sync"
 
 	"github.com/psuijk/silt/internal/api"
@@ -24,6 +25,8 @@ type engine interface {
 type projectStore interface {
 	ListProjects() ([]api.Project, error)
 	LoadConfig(project string) (api.ProjectConfig, error)
+	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
+	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -51,6 +54,7 @@ func New(ctx context.Context, e engine, store projectStore) *Server {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
 	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
+	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
@@ -154,6 +158,43 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	out := projectDetailJSON{ID: cfg.ID, Sources: []sourceJSON{}}
 	for _, sc := range cfg.Sources() {
 		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest})
+	}
+	writeJSON(w, out)
+}
+
+type artifactJSON struct {
+	Path  string `json:"path"`  // vault-relative, e.g. "raw/transcripts/2026-07/x.txt"
+	Title string `json:"title"` // human label (may be empty)
+	Type  string `json:"type"`  // source connector type (readai, gdoc, …)
+	Date  string `json:"date"`  // OccurredAt (else FetchedAt), YYYY-MM-DD
+}
+
+// handleGetArtifacts returns a project's indexed documents (GET /projects/{project}/
+// artifacts) — the current raw/ artifact per source item, vault-relative so the UI can
+// build the folder tree.
+func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
+	project := r.PathValue("project")
+	proj, err := s.store.Project(project)
+	if err != nil {
+		http.Error(w, "artifacts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	refs, err := s.store.ArtifactsForWindow(project, api.WindowLatest)
+	if err != nil {
+		http.Error(w, "artifacts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]artifactJSON, 0, len(refs))
+	for _, ref := range refs {
+		path := ref.Path
+		if rel, err := filepath.Rel(proj.VaultPath, ref.Path); err == nil {
+			path = filepath.ToSlash(rel)
+		}
+		when := ref.FetchedAt
+		if ref.OccurredAt != nil {
+			when = *ref.OccurredAt
+		}
+		out = append(out, artifactJSON{Path: path, Title: ref.Title, Type: ref.SourceType, Date: when.Format("2006-01-02")})
 	}
 	writeJSON(w, out)
 }
