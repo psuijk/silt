@@ -22,6 +22,7 @@ import (
 	"github.com/psuijk/silt/internal/connectors/readai"
 	"github.com/psuijk/silt/internal/core"
 	"github.com/psuijk/silt/internal/manifests"
+	"github.com/psuijk/silt/internal/oauth"
 	"github.com/psuijk/silt/internal/server"
 	"github.com/psuijk/silt/internal/store/sqlite"
 )
@@ -145,17 +146,25 @@ func importConfig(store *sqlite.Store, ymlPath, vault string) error {
 // READAI_API_TOKEN (no refresh, ~10 min) for a quick smoke test; else an empty
 // static token so readai still registers and pulls fail with a clear auth error
 // rather than "no connector".
-func buildReadaiTokenSource(dbPath string) (readai.TokenSource, error) {
+func buildReadaiTokenSource(dbPath string) (oauth.TokenSource, error) {
 	id, secret := os.Getenv("READAI_CLIENT_ID"), os.Getenv("READAI_CLIENT_SECRET")
 	if id != "" && secret != "" {
 		tokenPath := filepath.Join(filepath.Dir(dbPath), "readai-refresh.json")
 		log.Printf("silt: readai using OAuth (refresh token persisted at %s)", tokenPath)
-		return readai.NewOAuthTokenSource(&http.Client{Timeout: 30 * time.Second}, id, secret, os.Getenv("READAI_REFRESH_TOKEN"), tokenPath)
+		return oauth.New(oauth.Config{
+			Client:       &http.Client{Timeout: 30 * time.Second},
+			TokenURL:     "https://authn.read.ai/oauth2/token",
+			ClientID:     id,
+			ClientSecret: secret,
+			Auth:         oauth.AuthBasic, // Read.ai uses client_secret_basic
+			SeedRefresh:  os.Getenv("READAI_REFRESH_TOKEN"),
+			TokenPath:    tokenPath,
+		})
 	}
 	if t := os.Getenv("READAI_API_TOKEN"); t != "" {
 		log.Print("silt: readai using static READAI_API_TOKEN (no refresh; ~10 min)")
-		return readai.StaticToken(t), nil
+		return oauth.StaticToken(t), nil
 	}
 	log.Print("silt: no Read.ai credentials in env — readai pulls will fail auth")
-	return readai.StaticToken(""), nil
+	return oauth.StaticToken(""), nil
 }

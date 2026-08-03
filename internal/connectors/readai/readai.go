@@ -18,27 +18,12 @@ import (
 	"time"
 
 	"github.com/psuijk/silt/internal/api"
+	"github.com/psuijk/silt/internal/oauth"
 	"gopkg.in/yaml.v3"
 )
 
 // sourceType is the connector's registry key (a source's `type:` in project.yml).
 const sourceType = "readai"
-
-// TokenSource yields a valid Read.ai Bearer token, refreshing as needed — the seam
-// that keeps OAuth out of the connector. Token takes a context because a real impl
-// refreshes over the network. The v1 impl is StaticToken; the OAuth 2.1 client
-// (dynamic registration + rotating refresh) implements this same seam later, with
-// no change to the connector (§ auth).
-type TokenSource interface {
-	Token(ctx context.Context) (string, error)
-}
-
-// StaticToken is a fixed Bearer — the v1 token source (read from env) and the canned
-// token in tests. It does NOT refresh, so a real Read.ai access token stops working
-// ~10 min after issue; that's why it's a placeholder until the OAuth client lands.
-type StaticToken string
-
-func (t StaticToken) Token(context.Context) (string, error) { return string(t), nil }
 
 // config is a readai source's decoded `config:` block. Folder OPTIONALLY scopes the
 // source to one Read.ai folder: set → only meetings whose `folders` contain it;
@@ -55,13 +40,13 @@ type config struct {
 // (which touches neither), so registry wiring can call Type()/ParseConfig freely.
 type Connector struct {
 	http   *http.Client
-	tokens TokenSource
+	tokens oauth.TokenSource
 	now    func() time.Time // injectable clock (nil = time.Now); set in tests for deterministic windows
 }
 
 // New builds a Connector with its injected transport + token source. A nil client
 // falls back to http.DefaultClient; pass a client with a timeout in production.
-func New(client *http.Client, tokens TokenSource) Connector {
+func New(client *http.Client, tokens oauth.TokenSource) Connector {
 	if client == nil {
 		client = http.DefaultClient
 	}
