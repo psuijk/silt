@@ -205,7 +205,7 @@ fn NewProjectForm(on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> 
     rsx! {
         div { class: "form",
             div { class: "form-title", "New project" }
-            Field { label: "project id", placeholder: "axiom", value: id }
+            Field { label: "project id", placeholder: "enter a project name", value: id }
             div { class: "form-row",
                 label { class: "form-label", "vault folder" }
                 input {
@@ -282,7 +282,7 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
     rsx! {
         div { class: "form",
             div { class: "form-title", "New source" }
-            Field { label: "key", placeholder: "axiom-calls", value: key }
+            Field { label: "key", placeholder: "a name for this source", value: key }
             Field { label: "vault folder", placeholder: "transcripts", value: dest }
             div { class: "form-row",
                 label { class: "form-label", "type" }
