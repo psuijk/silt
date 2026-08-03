@@ -8,6 +8,11 @@
 //   styles — the stylesheet
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 mod api;
 mod state;
@@ -16,7 +21,96 @@ mod tree;
 mod ui;
 
 fn main() {
+    // Start the Go engine as a sidecar so a single `cargo run` brings up the whole app.
+    spawn_backend();
+    wait_ready(Duration::from_secs(20));
     dioxus::launch(App);
+}
+
+// engine_pid holds the sidecar's PID (0 = none) so the atexit hook can reap it. A
+// static is required because `dioxus::launch` is `-> !` and tears the process down via
+// `std::process::exit`, so a normal Drop guard would never run — but C `atexit` hooks
+// DO run on `exit()`, and they can only reach the PID through global state.
+static ENGINE_PID: AtomicI32 = AtomicI32::new(0);
+
+// reap_engine is the atexit hook: SIGTERM the sidecar so closing the window doesn't
+// leave the engine holding :8080. SIGTERM (not SIGKILL) lets the Go server run its
+// graceful-shutdown path. extern "C" + no captures because atexit calls it as a C fn.
+extern "C" fn reap_engine() {
+    let pid = ENGINE_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
+// addr is the engine's HTTP address — kept in sync with api::SILT_API (localhost:8080).
+fn addr() -> SocketAddr {
+    "127.0.0.1:8080".parse().expect("valid socket addr")
+}
+
+// serving reports whether something already answers on the engine's port.
+fn serving() -> bool {
+    TcpStream::connect_timeout(&addr(), Duration::from_millis(200)).is_ok()
+}
+
+// spawn_backend builds + launches the Go engine and registers the atexit reaper so the
+// child dies with the app. If a server is already up (one started by hand, or an orphan
+// from a previous run) it attaches to that instead of spawning a duplicate that couldn't
+// bind — and does NOT register the reaper, since we don't own that process. Any failure
+// (no Go toolchain, build error) is non-fatal: it logs, and the UI surfaces the
+// connection error just as it would if the backend were down.
+fn spawn_backend() {
+    if serving() {
+        eprintln!("silt-desktop: :8080 already serving — attaching to it, not spawning");
+        return;
+    }
+    // The repo root, resolved at build time so it doesn't depend on the launch cwd.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bin = std::env::temp_dir().join("silt-serve");
+
+    // Build the binary and run it directly — NOT `go run`, whose grandchild server would
+    // survive a kill of the wrapper. One child = the server, so the reaper's kill lands.
+    eprintln!("silt-desktop: building silt engine…");
+    let built = Command::new("go")
+        .args(["build", "-o"])
+        .arg(&bin)
+        .arg("./cmd/silt")
+        .current_dir(&repo_root)
+        .status();
+    match built {
+        Ok(s) if s.success() => {}
+        _ => {
+            eprintln!("silt-desktop: `go build` failed — start `silt serve` manually");
+            return;
+        }
+    }
+
+    // Run from the repo root so the engine's default silt.db path is stable across
+    // launches. Stdio is inherited, so engine logs share this terminal.
+    match Command::new(&bin).current_dir(&repo_root).spawn() {
+        Ok(child) => {
+            ENGINE_PID.store(child.id() as i32, Ordering::SeqCst);
+            unsafe { libc::atexit(reap_engine) };
+            eprintln!("silt-desktop: started silt engine (pid {})", child.id());
+        }
+        Err(e) => eprintln!("silt-desktop: spawn engine: {e}"),
+    }
+}
+
+// wait_ready blocks until the engine answers on its port (or the timeout elapses), so
+// the first data fetch after launch succeeds rather than racing a still-booting server.
+fn wait_ready(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if serving() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    eprintln!("silt-desktop: engine not ready after {timeout:?} — the UI may show a connection error");
 }
 
 #[component]

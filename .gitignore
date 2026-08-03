@@ -20,3 +20,8 @@ go.work.sum
 
 # stray root build output (go build ./...)
 /silt
+
+# SQLite engine store (local dev DB + WAL sidecars)
+silt.db
+silt.db-wal
+silt.db-shm

@@ -10,19 +10,9 @@ import (
 	"time"
 
 	"github.com/psuijk/silt/internal/api"
+	"github.com/psuijk/silt/internal/oauth"
 	"gopkg.in/yaml.v3"
 )
-
-// StaticToken hands back its fixed string as the Bearer, unchanged.
-func TestStaticTokenReturnsBearer(t *testing.T) {
-	tok, err := StaticToken("ory_at_abc").Token(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tok != "ory_at_abc" {
-		t.Fatalf("token = %q, want %q", tok, "ory_at_abc")
-	}
-}
 
 // block builds the mapping node the engine hands ParseConfig as SourceConfig.RawConfig
 // — i.e. the value of a source's `config:` key. Unmarshalling into a Node yields a
@@ -109,7 +99,7 @@ func okJSON(body string) *http.Response {
 
 // testConn builds a Connector served by fn, with a fixed Bearer and the fixed clock.
 func testConn(fn func(*http.Request) (*http.Response, error)) Connector {
-	c := New(&http.Client{Transport: roundTripFunc(fn)}, StaticToken("ory_at_x"))
+	c := New(&http.Client{Transport: roundTripFunc(fn)}, oauth.StaticToken("ory_at_x"))
 	c.now = func() time.Time { return testNow }
 	return c
 }

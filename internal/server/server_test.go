@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,8 +78,15 @@ func (f fakeProjects) LoadConfig(project string) (api.ProjectConfig, error) {
 }
 
 func (f fakeProjects) Project(id string) (api.Project, error) {
-	return api.Project{ID: id, VaultPath: "/vault/" + id}, nil
+	for _, x := range f.ids {
+		if x == id {
+			return api.Project{ID: id, VaultPath: "/vault/" + id}, nil
+		}
+	}
+	return api.Project{}, fmt.Errorf("not registered: %s", id)
 }
+
+func (f fakeProjects) RegisterProject(api.Project) error { return nil }
 
 func (f fakeProjects) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
 	return f.artifacts, nil
@@ -274,6 +283,49 @@ func TestHandleListProjects(t *testing.T) {
 	}
 }
 
+// POST /projects registers a new project from {id, vaultPath} — the UI's "New project".
+func TestHandleCreateProject(t *testing.T) {
+	vault := t.TempDir() // must be an existing directory
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+
+	body := fmt.Sprintf(`{"id":"newproj","vaultPath":%q}`, vault)
+	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A duplicate id (already registered) is a 409, not a 500 or a silent overwrite.
+func TestHandleCreateProjectDuplicateIs409(t *testing.T) {
+	vault := t.TempDir()
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"taken"}})
+
+	body := fmt.Sprintf(`{"id":"taken","vaultPath":%q}`, vault)
+	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409", rec.Code)
+	}
+}
+
+// A vault path that isn't an existing directory is a 400 (caught before registration).
+func TestHandleCreateProjectBadVaultIs400(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+
+	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(`{"id":"p","vaultPath":"/no/such/dir/xyzzy"}`))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", rec.Code)
+	}
+}
+
 // GET /projects/{project} returns the project id + its flattened sources.
 func TestHandleGetProject(t *testing.T) {
 	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{
@@ -304,7 +356,7 @@ func TestHandleGetProject(t *testing.T) {
 // GET /projects/{project}/artifacts returns indexed docs with vault-relative paths.
 func TestHandleGetArtifacts(t *testing.T) {
 	occ := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{artifacts: []api.ArtifactRef{
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"axiom"}, artifacts: []api.ArtifactRef{
 		{SourceKey: "axiom-calls", SourceType: "readai", Path: "/vault/axiom/raw/transcripts/2026-07/m1.txt", Title: "Sync", OccurredAt: &occ},
 	}})
 
