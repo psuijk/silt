@@ -18,6 +18,7 @@ import (
 	"github.com/psuijk/silt/internal/api"
 	"github.com/psuijk/silt/internal/blobs"
 	"github.com/psuijk/silt/internal/config"
+	"github.com/psuijk/silt/internal/connectors/local"
 	"github.com/psuijk/silt/internal/connectors/readai"
 	"github.com/psuijk/silt/internal/core"
 	"github.com/psuijk/silt/internal/manifests"
@@ -71,6 +72,11 @@ func main() {
 	}
 	readaiConn := readai.New(&http.Client{Timeout: 30 * time.Second}, readaiTokens)
 	connectors.Register(readaiConn.Type(), readaiConn)
+
+	// local — files on disk (content-hash detection, copy into raw/; ADR 0020). No
+	// injected deps: it reads the filesystem directly.
+	localConn := local.Connector{}
+	connectors.Register(localConn.Type(), localConn)
 
 	// Per-source-type rate gate (0018): default 4 concurrent calls per API until
 	// real per-type limit config exists.
