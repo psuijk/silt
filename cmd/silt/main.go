@@ -18,6 +18,7 @@ import (
 	"github.com/psuijk/silt/internal/api"
 	"github.com/psuijk/silt/internal/blobs"
 	"github.com/psuijk/silt/internal/config"
+	"github.com/psuijk/silt/internal/connectors/gdoc"
 	"github.com/psuijk/silt/internal/connectors/local"
 	"github.com/psuijk/silt/internal/connectors/readai"
 	"github.com/psuijk/silt/internal/core"
@@ -78,6 +79,16 @@ func main() {
 	// injected deps: it reads the filesystem directly.
 	localConn := local.Connector{}
 	connectors.Register(localConn.Type(), localConn)
+
+	// gdoc — Google Docs (change-token detection via the Drive `version`; §4.3, M2).
+	// Google credentials come from env (§10); the token source is AuthPost (Google uses
+	// client_secret_post), unlike readai's AuthBasic.
+	gdocTokens, err := buildGoogleTokenSource(*dbPath)
+	if err != nil {
+		log.Fatalf("silt: google token source: %v", err)
+	}
+	gdocConn := gdoc.New(&http.Client{Timeout: 30 * time.Second}, gdocTokens)
+	connectors.Register(gdocConn.Type(), gdocConn)
 
 	// Per-source-type rate gate (0018): default 4 concurrent calls per API until
 	// real per-type limit config exists.
@@ -166,5 +177,37 @@ func buildReadaiTokenSource(dbPath string) (oauth.TokenSource, error) {
 		return oauth.StaticToken(t), nil
 	}
 	log.Print("silt: no Read.ai credentials in env — readai pulls will fail auth")
+	return oauth.StaticToken(""), nil
+}
+
+// buildGoogleTokenSource picks the Google credential path from env (§10). With a client
+// id/secret + seed refresh token it returns the auto-refreshing OAuth source, persisting
+// the rotating refresh token next to the DB so restarts survive. Google is a
+// pre-registered client using client_secret_post (AuthPost), unlike Read.ai. Fallbacks:
+// a static GOOGLE_ACCESS_TOKEN for a quick smoke test; else an empty static token so
+// gdoc still registers and pulls fail with a clear auth error rather than "no connector".
+//
+// The seed refresh token comes from a one-time consent to the Drive read scope
+// (drive.readonly) against a Google Cloud OAuth Desktop client — see the M2 setup notes.
+func buildGoogleTokenSource(dbPath string) (oauth.TokenSource, error) {
+	id, secret := os.Getenv("GOOGLE_CLIENT_ID"), os.Getenv("GOOGLE_CLIENT_SECRET")
+	if id != "" && secret != "" {
+		tokenPath := filepath.Join(filepath.Dir(dbPath), "google-refresh.json")
+		log.Printf("silt: gdoc using OAuth (refresh token persisted at %s)", tokenPath)
+		return oauth.New(oauth.Config{
+			Client:       &http.Client{Timeout: 30 * time.Second},
+			TokenURL:     "https://oauth2.googleapis.com/token",
+			ClientID:     id,
+			ClientSecret: secret,
+			Auth:         oauth.AuthPost, // Google uses client_secret_post
+			SeedRefresh:  os.Getenv("GOOGLE_REFRESH_TOKEN"),
+			TokenPath:    tokenPath,
+		})
+	}
+	if t := os.Getenv("GOOGLE_ACCESS_TOKEN"); t != "" {
+		log.Print("silt: gdoc using static GOOGLE_ACCESS_TOKEN (no refresh; ~1 hr)")
+		return oauth.StaticToken(t), nil
+	}
+	log.Print("silt: no Google credentials in env — gdoc pulls will fail auth")
 	return oauth.StaticToken(""), nil
 }
