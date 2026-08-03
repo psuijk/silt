@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/psuijk/silt/internal/api"
+	"gopkg.in/yaml.v3"
 )
 
 // engine is the consumer-side view of *core.Engine the server needs — declared
@@ -19,9 +22,15 @@ type engine interface {
 	Payload(project string) (string, error)
 }
 
-// projects is the slice of the Store the server needs for update-all.
-type projects interface {
+// projectStore is the slice of the Store the server needs: list the registry
+// (update-all, the projects list) and read one project's config (its sources).
+type projectStore interface {
 	ListProjects() ([]api.Project, error)
+	LoadConfig(project string) (api.ProjectConfig, error)
+	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
+	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
+	LastRun(project string) (time.Time, bool, error)                       // "last updated"
+	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -32,7 +41,7 @@ type projects interface {
 type Server struct {
 	ctx    context.Context
 	engine engine
-	store  projects
+	store  projectStore
 	hub    *hub
 	mux    *http.ServeMux
 	wg     sync.WaitGroup
@@ -40,15 +49,19 @@ type Server struct {
 
 // New wires the server. ctx is the server's lifetime — cancelling it asks in-flight
 // runs to stop (then Wait drains them). It owns a fresh hub.
-func New(ctx context.Context, e engine, store projects) *Server {
+func New(ctx context.Context, e engine, store projectStore) *Server {
 	s := &Server{ctx: ctx, engine: e, store: store, hub: newHub(), mux: http.NewServeMux()}
 	s.routes()
 	return s
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate) // one project
-	s.mux.HandleFunc("POST /update", s.handleUpdateAll)        // all projects (omit id)
+	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
+	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
+	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
+	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
+	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
+	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 }
@@ -66,6 +79,9 @@ func (s *Server) trigger(project string) string {
 	sink := s.hub.sinkFor(project, runID)
 	s.wg.Go(func() {
 		s.engine.Run(s.ctx, project, nil, false, sink) // whole project; failure is isolated in the report
+		// Run-level done signal so the UI can flip a project updating→idle (per-source
+		// events alone can't tell "all sources finished" without knowing the count).
+		s.hub.publish(event{ProjectID: project, RunID: runID, Kind: kindRunFinished})
 	})
 	return runID
 }
@@ -105,6 +121,163 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, map[string][]string{"runIds": ids})
+}
+
+// projectJSON / sourceJSON are the read-model the UI consumes — deliberately small
+// and stable, decoupled from the internal api structs.
+type projectJSON struct {
+	ID        string `json:"id"`
+	VaultPath string `json:"vaultPath"`
+	UpdatedAt string `json:"updatedAt"` // last run's date (YYYY-MM-DD), "" if never run
+}
+
+// lastUpdated formats a project's most recent run date for the UI ("" if never run).
+func (s *Server) lastUpdated(project string) string {
+	t, ok, err := s.store.LastRun(project)
+	if err != nil || !ok {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
+type sourceJSON struct {
+	Key  string `json:"key"`
+	Type string `json:"type"`
+	Dest string `json:"dest"`
+}
+
+type projectDetailJSON struct {
+	ID        string       `json:"id"`
+	UpdatedAt string       `json:"updatedAt"`
+	Sources   []sourceJSON `json:"sources"`
+}
+
+// handleListProjects returns the registry (GET /projects) — the UI's project list.
+func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
+	ps, err := s.store.ListProjects()
+	if err != nil {
+		http.Error(w, "projects: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]projectJSON, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, projectJSON{ID: p.ID, VaultPath: p.VaultPath, UpdatedAt: s.lastUpdated(p.ID)})
+	}
+	writeJSON(w, out)
+}
+
+// handleGetProject returns one project's id + its flattened source list (GET
+// /projects/{project}) — what the UI shows as a project's rows.
+func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.LoadConfig(r.PathValue("project"))
+	if err != nil {
+		http.Error(w, "project: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := projectDetailJSON{ID: cfg.ID, UpdatedAt: s.lastUpdated(cfg.ID), Sources: []sourceJSON{}}
+	for _, sc := range cfg.Sources() {
+		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest})
+	}
+	writeJSON(w, out)
+}
+
+type artifactJSON struct {
+	Path  string `json:"path"`  // vault-relative, e.g. "raw/transcripts/2026-07/x.txt"
+	Title string `json:"title"` // human label (may be empty)
+	Type  string `json:"type"`  // source connector type (readai, gdoc, …)
+	Date  string `json:"date"`  // OccurredAt (else FetchedAt), YYYY-MM-DD
+}
+
+// handleGetArtifacts returns a project's indexed documents (GET /projects/{project}/
+// artifacts) — the current raw/ artifact per source item, vault-relative so the UI can
+// build the folder tree.
+func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
+	project := r.PathValue("project")
+	proj, err := s.store.Project(project)
+	if err != nil {
+		http.Error(w, "artifacts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	refs, err := s.store.ArtifactsForWindow(project, api.WindowLatest)
+	if err != nil {
+		http.Error(w, "artifacts: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]artifactJSON, 0, len(refs))
+	for _, ref := range refs {
+		path := ref.Path
+		if rel, err := filepath.Rel(proj.VaultPath, ref.Path); err == nil {
+			path = filepath.ToSlash(rel)
+		}
+		when := ref.FetchedAt
+		if ref.OccurredAt != nil {
+			when = *ref.OccurredAt
+		}
+		out = append(out, artifactJSON{Path: path, Title: ref.Title, Type: ref.SourceType, Date: when.Format("2006-01-02")})
+	}
+	writeJSON(w, out)
+}
+
+// handleAddSource adds a readai source to a project's config (POST /projects/{project}/
+// sources) and persists it (0013). v1: readai only, minimal validation. The connector's
+// own params (folder/since) go into the `config:` block; the source lands in the `dest`
+// folder, reusing that folder's layout if it already exists.
+func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
+	project := r.PathValue("project")
+	var req struct {
+		Key    string            `json:"key"`
+		Dest   string            `json:"dest"`
+		Type   string            `json:"type"`
+		Config map[string]string `json:"config"` // the connector's own config: block
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" || req.Dest == "" {
+		http.Error(w, `add source: body must be {"key":"…","dest":"…","type":"…","config":{…}}`, http.StatusBadRequest)
+		return
+	}
+	if req.Type == "" {
+		req.Type = "readai"
+	}
+	cfg, err := s.store.LoadConfig(project)
+	if err != nil {
+		http.Error(w, "add source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	// The connector's config: block, kept as a yaml.Node for its own ParseConfig — the
+	// server stays connector-agnostic (it never decodes the block itself). Empty config
+	// leaves a zero node, which ParseConfig treats as "no config".
+	var raw yaml.Node
+	if len(req.Config) > 0 {
+		if err := raw.Encode(req.Config); err != nil {
+			http.Error(w, "add source: encode config: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	src := api.SourceConfig{Key: req.Key, Type: req.Type, Dest: req.Dest, RawConfig: raw}
+	addSourceToFolder(&cfg.Raw, req.Dest, src)
+
+	if err := s.store.SaveConfig(project, cfg); err != nil {
+		http.Error(w, "add source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+// addSourceToFolder places src under the dest folder block, creating it if absent.
+// The source inherits the folder's layout (NameTemplate); a new folder defaults to a
+// date-organized layout suited to readai transcripts.
+func addSourceToFolder(root *api.FolderConfig, dest string, src api.SourceConfig) {
+	for i := range root.Folders {
+		if root.Folders[i].Name == dest {
+			src.NameTemplate = root.Folders[i].NameTemplate
+			root.Folders[i].Sources = append(root.Folders[i].Sources, src)
+			return
+		}
+	}
+	src.NameTemplate = "{date:2006-01}/{source_id}.{ext}"
+	root.Folders = append(root.Folders, api.FolderConfig{
+		Name: dest, NameTemplate: src.NameTemplate, Sources: []api.SourceConfig{src},
+	})
 }
 
 // handlePayload composes and returns a project's manifest on demand (GET

@@ -55,15 +55,39 @@ func (e *fakeEngine) projectCalls() []string {
 	return append([]string(nil), e.calls...)
 }
 
-type fakeProjects struct{ ids []string }
+type fakeProjects struct {
+	ids       []string
+	sources   []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
+	artifacts []api.ArtifactRef  // returned by ArtifactsForWindow (for the artifacts handler)
+	lastRun   time.Time          // returned by LastRun
+	lastRunOK bool
+}
 
 func (f fakeProjects) ListProjects() ([]api.Project, error) {
 	ps := make([]api.Project, len(f.ids))
 	for i, id := range f.ids {
-		ps[i] = api.Project{ID: id}
+		ps[i] = api.Project{ID: id, VaultPath: "/vault/" + id}
 	}
 	return ps, nil
 }
+
+func (f fakeProjects) LoadConfig(project string) (api.ProjectConfig, error) {
+	return api.ProjectConfig{ID: project, Raw: api.FolderConfig{Sources: f.sources}}, nil
+}
+
+func (f fakeProjects) Project(id string) (api.Project, error) {
+	return api.Project{ID: id, VaultPath: "/vault/" + id}, nil
+}
+
+func (f fakeProjects) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
+	return f.artifacts, nil
+}
+
+func (f fakeProjects) LastRun(string) (time.Time, bool, error) {
+	return f.lastRun, f.lastRunOK, nil
+}
+
+func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
 
 // --- orchestration ---------------------------------------------------------
 
@@ -224,5 +248,78 @@ func TestHandlePayloadErrorIs500(t *testing.T) {
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d, want 500", rec.Code)
+	}
+}
+
+// GET /projects returns the registry as a JSON array of {id, vaultPath}.
+func TestHandleListProjects(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"a", "b"}})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got []struct {
+		ID        string `json:"id"`
+		VaultPath string `json:"vaultPath"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" || got[0].VaultPath != "/vault/a" {
+		t.Fatalf("projects = %+v; want a,b with vault paths", got)
+	}
+}
+
+// GET /projects/{project} returns the project id + its flattened sources.
+func TestHandleGetProject(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{
+		{Key: "axiom-calls", Type: "readai", Dest: "transcripts"},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/axiom", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got struct {
+		ID      string `json:"id"`
+		Sources []struct {
+			Key, Type, Dest string
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "axiom" || len(got.Sources) != 1 || got.Sources[0].Key != "axiom-calls" || got.Sources[0].Type != "readai" {
+		t.Fatalf("project detail = %+v; want axiom with source axiom-calls/readai", got)
+	}
+}
+
+// GET /projects/{project}/artifacts returns indexed docs with vault-relative paths.
+func TestHandleGetArtifacts(t *testing.T) {
+	occ := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{artifacts: []api.ArtifactRef{
+		{SourceKey: "axiom-calls", SourceType: "readai", Path: "/vault/axiom/raw/transcripts/2026-07/m1.txt", Title: "Sync", OccurredAt: &occ},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/axiom/artifacts", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got []struct{ Path, Title, Type, Date string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "raw/transcripts/2026-07/m1.txt" || got[0].Type != "readai" || got[0].Date != "2026-07-17" {
+		t.Fatalf("artifacts = %+v; want vault-relative readai doc dated 2026-07-17", got)
 	}
 }
