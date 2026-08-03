@@ -56,8 +56,11 @@ func (e *fakeEngine) projectCalls() []string {
 }
 
 type fakeProjects struct {
-	ids     []string
-	sources []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
+	ids       []string
+	sources   []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
+	artifacts []api.ArtifactRef  // returned by ArtifactsForWindow (for the artifacts handler)
+	lastRun   time.Time          // returned by LastRun
+	lastRunOK bool
 }
 
 func (f fakeProjects) ListProjects() ([]api.Project, error) {
@@ -71,6 +74,20 @@ func (f fakeProjects) ListProjects() ([]api.Project, error) {
 func (f fakeProjects) LoadConfig(project string) (api.ProjectConfig, error) {
 	return api.ProjectConfig{ID: project, Raw: api.FolderConfig{Sources: f.sources}}, nil
 }
+
+func (f fakeProjects) Project(id string) (api.Project, error) {
+	return api.Project{ID: id, VaultPath: "/vault/" + id}, nil
+}
+
+func (f fakeProjects) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
+	return f.artifacts, nil
+}
+
+func (f fakeProjects) LastRun(string) (time.Time, bool, error) {
+	return f.lastRun, f.lastRunOK, nil
+}
+
+func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
 
 // --- orchestration ---------------------------------------------------------
 
@@ -281,5 +298,28 @@ func TestHandleGetProject(t *testing.T) {
 	}
 	if got.ID != "axiom" || len(got.Sources) != 1 || got.Sources[0].Key != "axiom-calls" || got.Sources[0].Type != "readai" {
 		t.Fatalf("project detail = %+v; want axiom with source axiom-calls/readai", got)
+	}
+}
+
+// GET /projects/{project}/artifacts returns indexed docs with vault-relative paths.
+func TestHandleGetArtifacts(t *testing.T) {
+	occ := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{artifacts: []api.ArtifactRef{
+		{SourceKey: "axiom-calls", SourceType: "readai", Path: "/vault/axiom/raw/transcripts/2026-07/m1.txt", Title: "Sync", OccurredAt: &occ},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/axiom/artifacts", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got []struct{ Path, Title, Type, Date string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "raw/transcripts/2026-07/m1.txt" || got[0].Type != "readai" || got[0].Date != "2026-07-17" {
+		t.Fatalf("artifacts = %+v; want vault-relative readai doc dated 2026-07-17", got)
 	}
 }

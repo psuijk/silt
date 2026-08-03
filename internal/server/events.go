@@ -26,9 +26,17 @@ type finishedEvent struct {
 	Report  api.SourceReport `json:"report"`
 }
 
+// runFinishedEvent is the run-level "done" payload (no source) — the UI's idle signal.
+type runFinishedEvent struct {
+	Project string `json:"project"`
+	RunID   string `json:"runId"`
+}
+
 // payloadFor maps an internal event to its SSE event name and JSON payload.
 func payloadFor(ev event) (name string, payload any) {
 	switch ev.Kind {
+	case kindRunFinished:
+		return "run-finished", runFinishedEvent{Project: ev.ProjectID, RunID: ev.RunID}
 	case kindFinished:
 		return "finished", finishedEvent{Project: ev.ProjectID, RunID: ev.RunID, Source: ev.SourceKey, Report: ev.Report}
 	default:
