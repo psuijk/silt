@@ -37,6 +37,8 @@ html, body {
 }
 .tagline { color: var(--faint); font-size: 12.5px; letter-spacing: 0.02em; }
 
+.list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.list-head .section-label { margin-bottom: 0; }
 .list { display: flex; flex-direction: column; gap: 8px; }
 
 /* project card — single row (Update button vertically centered); name + last-updated

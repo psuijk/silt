@@ -68,6 +68,23 @@ pub async fn trigger_update(id: String) {
         .await;
 }
 
+// create_project registers a new project (the "New project" form). vault_path must be
+// an existing directory the app resolved via the OS folder picker.
+pub async fn create_project(id: String, vault_path: String) -> Result<(), String> {
+    let body = serde_json::json!({ "id": id, "vaultPath": vault_path });
+    let resp = reqwest::Client::new()
+        .post(format!("{SILT_API}/projects"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("server returned {}", resp.status()))
+    }
+}
+
 pub async fn add_source(
     id: String,
     key: String,

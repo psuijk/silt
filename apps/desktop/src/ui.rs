@@ -8,13 +8,27 @@ use std::collections::HashMap;
 
 #[component]
 pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
-    let refresh = use_context::<Refresh>();
+    let mut refresh = use_context::<Refresh>();
+    let mut show_form = use_signal(|| false);
     let projects = use_resource(move || {
         let _ = refresh(); // re-fetch when a run finishes
         async move { api::projects().await }
     });
 
     rsx! {
+        div { class: "list-head",
+            div { class: "section-label", "projects" }
+            button { class: "btn-ghost", onclick: move |_| show_form.set(!show_form()), "+ New project" }
+        }
+        if show_form() {
+            NewProjectForm {
+                on_created: move |_| {
+                    show_form.set(false);
+                    refresh.set(refresh() + 1); // reflect the new project
+                },
+                on_cancel: move |_| show_form.set(false),
+            }
+        }
         match &*projects.read_unchecked() {
             None => rsx! { p { class: "muted", "Loading…" } },
             Some(Err(e)) => rsx! { StatusMsg { kind: "error", text: "{e}" } },
@@ -160,6 +174,65 @@ fn UpdateButton(id: String) -> Element {
                 spawn(async move { api::trigger_update(p).await });
             },
             "Update"
+        }
+    }
+}
+
+// NewProjectForm creates a project from an id + a vault directory. The vault is chosen
+// with the native folder picker (so the path is guaranteed to exist), though it can be
+// edited by hand. On success the list refreshes and the project appears.
+#[component]
+fn NewProjectForm(on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
+    let id = use_signal(String::new);
+    let mut vault = use_signal(String::new);
+    let mut error = use_signal(String::new);
+
+    let create = move |_| {
+        if id().trim().is_empty() || vault().trim().is_empty() {
+            error.set("project id and vault folder are required".into());
+            return;
+        }
+        let (i, v) = (id(), vault());
+        let mut error = error;
+        spawn(async move {
+            match api::create_project(i, v).await {
+                Ok(()) => on_created.call(()),
+                Err(e) => error.set(e),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "form",
+            div { class: "form-title", "New project" }
+            Field { label: "project id", placeholder: "axiom", value: id }
+            div { class: "form-row",
+                label { class: "form-label", "vault folder" }
+                input {
+                    class: "input",
+                    placeholder: "/path/to/vault",
+                    value: "{vault}",
+                    oninput: move |e| vault.set(e.value()),
+                }
+                button {
+                    class: "btn-ghost",
+                    onclick: move |_| {
+                        spawn(async move {
+                            if let Some(h) = rfd::AsyncFileDialog::new().pick_folder().await {
+                                vault.set(h.path().display().to_string());
+                            }
+                        });
+                    },
+                    "Choose…"
+                }
+            }
+            if !error().is_empty() {
+                div { class: "form-error", "{error}" }
+            }
+            div { class: "form-actions",
+                button { class: "btn-ghost", onclick: move |_| on_cancel.call(()), "Cancel" }
+                button { class: "btn-update", onclick: create, "Create" }
+            }
         }
     }
 }

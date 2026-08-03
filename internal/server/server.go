@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type projectStore interface {
 	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
 	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
 	LastRun(project string) (time.Time, bool, error)                       // "last updated"
+	RegisterProject(p api.Project) error                                   // config-write (create project)
 	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
 }
 
@@ -57,6 +59,7 @@ func New(ctx context.Context, e engine, store projectStore) *Server {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
+	s.mux.HandleFunc("POST /projects", s.handleCreateProject)   // config-write: create a project
 	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
 	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
 	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
@@ -164,6 +167,35 @@ func (s *Server) handleListProjects(w http.ResponseWriter, _ *http.Request) {
 		out = append(out, projectJSON{ID: p.ID, VaultPath: p.VaultPath, UpdatedAt: s.lastUpdated(p.ID)})
 	}
 	writeJSON(w, out)
+}
+
+// handleCreateProject registers a new project (POST /projects) from {id, vaultPath} —
+// the UI's "New project", the config-write counterpart to the `-import` boot flag. The
+// vault must be an existing directory (silt creates raw/ beneath it on the first run);
+// a duplicate id is a 409. The project starts with no sources — add them via POST
+// /projects/{id}/sources.
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID        string `json:"id"`
+		VaultPath string `json:"vaultPath"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" || req.VaultPath == "" {
+		http.Error(w, `create project: body must be {"id":"…","vaultPath":"…"}`, http.StatusBadRequest)
+		return
+	}
+	if fi, err := os.Stat(req.VaultPath); err != nil || !fi.IsDir() {
+		http.Error(w, "create project: vault path must be an existing directory", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.store.Project(req.ID); err == nil { // already registered
+		http.Error(w, "create project: id "+req.ID+" already exists", http.StatusConflict)
+		return
+	}
+	if err := s.store.RegisterProject(api.Project{ID: req.ID, VaultPath: req.VaultPath}); err != nil {
+		http.Error(w, "create project: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
 }
 
 // handleGetProject returns one project's id + its flattened source list (GET
