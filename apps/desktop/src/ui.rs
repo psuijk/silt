@@ -221,7 +221,10 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
             }
             match typ().as_str() {
                 "gdoc" => rsx! { Field { label: "doc id", placeholder: "1AbC…", value: doc_id } },
-                "local" => rsx! { Field { label: "glob", placeholder: "inbox/*.md", value: glob } },
+                "local" => rsx! {
+                    Field { label: "glob", placeholder: "inbox/*.md", value: glob }
+                    PickRow { glob }
+                },
                 _ => rsx! {
                     Field { label: "Read.ai folder", placeholder: "optional — scope to one folder", value: folder }
                     Field { label: "since", placeholder: "optional — YYYY-MM-DD", value: since }
@@ -249,6 +252,44 @@ fn Field(label: String, placeholder: String, value: Signal<String>) -> Element {
                 placeholder,
                 value: "{value}",
                 oninput: move |e| value.set(e.value()),
+            }
+        }
+    }
+}
+
+// PickRow offers native OS pickers for a local source, filling the glob field: a chosen
+// file becomes an exact-match glob (its path); a chosen folder becomes "<folder>/*" (its
+// direct files — Go's globber is non-recursive, and the connector skips subdirectories).
+// The dialogs are async so they never block the UI event loop.
+#[component]
+fn PickRow(glob: Signal<String>) -> Element {
+    let mut glob = glob;
+    rsx! {
+        div { class: "form-row",
+            label { class: "form-label", "" }
+            div { class: "pick-actions",
+                button {
+                    class: "btn-ghost",
+                    onclick: move |_| {
+                        spawn(async move {
+                            if let Some(h) = rfd::AsyncFileDialog::new().pick_file().await {
+                                glob.set(h.path().display().to_string());
+                            }
+                        });
+                    },
+                    "Choose file…"
+                }
+                button {
+                    class: "btn-ghost",
+                    onclick: move |_| {
+                        spawn(async move {
+                            if let Some(h) = rfd::AsyncFileDialog::new().pick_folder().await {
+                                glob.set(format!("{}/*", h.path().display()));
+                            }
+                        });
+                    },
+                    "Choose folder…"
+                }
             }
         }
     }

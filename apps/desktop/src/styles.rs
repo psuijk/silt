@@ -134,6 +134,7 @@ select.input {
   background-repeat: no-repeat;
   background-position: right 11px center;
 }
+.pick-actions { display: flex; gap: 8px; }
 .form-error { color: var(--danger); font-size: 12.5px; margin: 4px 0 10px; }
 .form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
 .btn-ghost {
