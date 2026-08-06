@@ -31,8 +31,17 @@ type projectStore interface {
 	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
 	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
 	LastRun(project string) (time.Time, bool, error)                       // "last updated"
+	LastRunReport(project string) (api.RunReport, bool, error)             // last run's per-source outcomes
 	RegisterProject(p api.Project) error                                   // config-write (create project)
 	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
+}
+
+// connections is the slice of the OAuth connection manager the server needs: list each
+// provider's auth state and begin a provider's connect (returning the consent URL for
+// the client to open; §10).
+type connections interface {
+	List() []api.Connection
+	Begin(provider string) (authorizeURL string, err error)
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -44,15 +53,17 @@ type Server struct {
 	ctx    context.Context
 	engine engine
 	store  projectStore
+	conns  connections
 	hub    *hub
 	mux    *http.ServeMux
 	wg     sync.WaitGroup
 }
 
 // New wires the server. ctx is the server's lifetime — cancelling it asks in-flight
-// runs to stop (then Wait drains them). It owns a fresh hub.
-func New(ctx context.Context, e engine, store projectStore) *Server {
-	s := &Server{ctx: ctx, engine: e, store: store, hub: newHub(), mux: http.NewServeMux()}
+// runs to stop (then Wait drains them). conns is the OAuth connection manager. It owns a
+// fresh hub.
+func New(ctx context.Context, e engine, store projectStore, conns connections) *Server {
+	s := &Server{ctx: ctx, engine: e, store: store, conns: conns, hub: newHub(), mux: http.NewServeMux()}
 	s.routes()
 	return s
 }
@@ -62,7 +73,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /projects", s.handleCreateProject)   // config-write: create a project
 	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
 	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
+	s.mux.HandleFunc("GET /projects/{project}/lastrun", s.handleLastRun)        // last run's per-source outcomes
 	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
+	s.mux.HandleFunc("GET /connections", s.handleListConnections) // integration auth state
+	s.mux.HandleFunc("POST /connect/{provider}", s.handleConnect) // run a provider's OAuth connect
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
@@ -124,6 +138,37 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, map[string][]string{"runIds": ids})
+}
+
+// connectionJSON is the UI read-model for one integration's auth state.
+type connectionJSON struct {
+	Provider  string `json:"provider"`
+	Connected bool   `json:"connected"`
+}
+
+// handleListConnections returns each integration's auth state (GET /connections) — what
+// the connections UI renders as connected/Connect.
+func (s *Server) handleListConnections(w http.ResponseWriter, _ *http.Request) {
+	cons := s.conns.List()
+	out := make([]connectionJSON, 0, len(cons))
+	for _, c := range cons {
+		out = append(out, connectionJSON{Provider: c.Provider, Connected: c.Connected})
+	}
+	writeJSON(w, out)
+}
+
+// handleConnect begins a provider's OAuth connect (POST /connect/{provider}) and returns
+// the consent URL for the CLIENT to open in the user's browser. The redirect is awaited
+// server-side in the background; the client polls GET /connections for the result. A
+// begin failure (e.g. already connecting, listener bind) is a 502.
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	provider := r.PathValue("provider")
+	authURL, err := s.conns.Begin(provider)
+	if err != nil {
+		http.Error(w, "connect: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, map[string]string{"authorizeUrl": authURL})
 }
 
 // projectJSON / sourceJSON are the read-model the UI consumes — deliberately small
@@ -250,6 +295,33 @@ func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// runOutcomeJSON is the UI read-model for one source's result in the last run.
+type runOutcomeJSON struct {
+	Source  string   `json:"source"`
+	Written int      `json:"written"`
+	Pulled  int      `json:"pulled"`
+	Failed  int      `json:"failed"`
+	Errors  []string `json:"errors"`
+}
+
+// handleLastRun returns the most recent run's per-source outcomes (GET /projects/
+// {project}/lastrun) — counts + any errors, read from run history so it survives a
+// restart. An empty array means the project has never run.
+func (s *Server) handleLastRun(w http.ResponseWriter, r *http.Request) {
+	rep, ok, err := s.store.LastRunReport(r.PathValue("project"))
+	if err != nil {
+		http.Error(w, "lastrun: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	out := make([]runOutcomeJSON, 0)
+	if ok {
+		for _, sr := range rep.Sources {
+			out = append(out, runOutcomeJSON{Source: sr.Key, Written: sr.Written, Pulled: sr.Pulled, Failed: sr.Failed, Errors: sr.Errors})
+		}
+	}
+	writeJSON(w, out)
+}
+
 // handleAddSource adds a readai source to a project's config (POST /projects/{project}/
 // sources) and persists it (0013). v1: readai only, minimal validation. The connector's
 // own params (folder/since) go into the `config:` block; the source lands in the `dest`
@@ -275,6 +347,15 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Source keys own their artifacts (source_key), so they must be unique within a
+	// project — reject a duplicate instead of silently piling on a second source.
+	for _, sc := range cfg.Sources() {
+		if sc.Key == req.Key {
+			http.Error(w, "add source: key "+req.Key+" already exists in this project", http.StatusConflict)
+			return
+		}
+	}
+
 	// The connector's config: block, kept as a yaml.Node for its own ParseConfig — the
 	// server stays connector-agnostic (it never decodes the block itself). Empty config
 	// leaves a zero node, which ParseConfig treats as "no config".
@@ -295,20 +376,34 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// addSourceToFolder places src under the dest folder block, creating it if absent.
-// The source inherits the folder's layout (NameTemplate); a new folder defaults to a
-// date-organized layout suited to readai transcripts.
+// layoutForType is the default raw/ naming for a UI-added source, chosen by connector
+// type. Date-based sources (readai transcripts) organize into month folders keyed by
+// their source id; document sources (gdoc, local, …) are named by the document's title
+// with no date folder — a date subfolder makes sense for a stream of meetings, not for
+// a single named doc.
+func layoutForType(typ string) string {
+	switch typ {
+	case "readai":
+		return "{date:2006-01}/{source_id}.{ext}"
+	default:
+		return "{title}.{ext}"
+	}
+}
+
+// addSourceToFolder places src under the dest folder block, creating it if absent. Each
+// source gets the layout appropriate to its own type (not the folder's), so a document
+// source never inherits a transcript folder's date layout. New folders carry no
+// folder-level template — sources bring their own.
 func addSourceToFolder(root *api.FolderConfig, dest string, src api.SourceConfig) {
+	src.NameTemplate = layoutForType(src.Type)
 	for i := range root.Folders {
 		if root.Folders[i].Name == dest {
-			src.NameTemplate = root.Folders[i].NameTemplate
 			root.Folders[i].Sources = append(root.Folders[i].Sources, src)
 			return
 		}
 	}
-	src.NameTemplate = "{date:2006-01}/{source_id}.{ext}"
 	root.Folders = append(root.Folders, api.FolderConfig{
-		Name: dest, NameTemplate: src.NameTemplate, Sources: []api.SourceConfig{src},
+		Name: dest, Sources: []api.SourceConfig{src},
 	})
 }
 

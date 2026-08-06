@@ -227,6 +227,27 @@ func (s *Store) LastRun(project string) (time.Time, bool, error) {
 	return t, true, nil
 }
 
+// LastRunReport returns the full report of a project's most recent run (ok=false if it
+// has never run) — powers the UI's "last run" per-source outcomes + errors, which must
+// survive an app restart (they are read from history, not live progress).
+func (s *Store) LastRunReport(project string) (api.RunReport, bool, error) {
+	var rj string
+	err := s.db.QueryRow(
+		`SELECT report_json FROM run WHERE project=? ORDER BY finished_at DESC LIMIT 1`, project,
+	).Scan(&rj)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.RunReport{}, false, nil
+	}
+	if err != nil {
+		return api.RunReport{}, false, fmt.Errorf("store: LastRunReport %q: %w", project, err)
+	}
+	var rep api.RunReport
+	if err := json.Unmarshal([]byte(rj), &rep); err != nil {
+		return api.RunReport{}, false, fmt.Errorf("store: LastRunReport %q: decode: %w", project, err)
+	}
+	return rep, true, nil
+}
+
 // PutSourceCache is the OPTIONAL pre-transform source cache (0007) — an M6 feature.
 // It is unimplemented and unused in v1 (no source declares cache retention and the
 // item pipeline never calls it); the method exists only to satisfy api.Store. The

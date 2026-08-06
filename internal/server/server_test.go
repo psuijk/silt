@@ -58,11 +58,13 @@ func (e *fakeEngine) projectCalls() []string {
 }
 
 type fakeProjects struct {
-	ids       []string
-	sources   []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
-	artifacts []api.ArtifactRef  // returned by ArtifactsForWindow (for the artifacts handler)
-	lastRun   time.Time          // returned by LastRun
-	lastRunOK bool
+	ids           []string
+	sources       []api.SourceConfig // returned by LoadConfig (for the project-detail handler)
+	artifacts     []api.ArtifactRef  // returned by ArtifactsForWindow (for the artifacts handler)
+	lastRun       time.Time          // returned by LastRun
+	lastRunOK     bool
+	lastRunReport api.RunReport // returned by LastRunReport
+	lastReportOK  bool
 }
 
 func (f fakeProjects) ListProjects() ([]api.Project, error) {
@@ -96,7 +98,28 @@ func (f fakeProjects) LastRun(string) (time.Time, bool, error) {
 	return f.lastRun, f.lastRunOK, nil
 }
 
+func (f fakeProjects) LastRunReport(string) (api.RunReport, bool, error) {
+	return f.lastRunReport, f.lastReportOK, nil
+}
+
 func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
+
+// fakeConns is a stand-in connection manager: List returns canned state, Begin records
+// calls and returns a canned consent URL (or fails if beginErr is set).
+type fakeConns struct {
+	list     []api.Connection
+	beginErr error
+	begun    []string
+}
+
+func (f *fakeConns) List() []api.Connection { return f.list }
+func (f *fakeConns) Begin(provider string) (string, error) {
+	if f.beginErr != nil {
+		return "", f.beginErr
+	}
+	f.begun = append(f.begun, provider)
+	return "https://auth.example/consent?x=1", nil
+}
 
 // --- orchestration ---------------------------------------------------------
 
@@ -104,7 +127,7 @@ func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
 // runID); a hub subscriber must see progress carrying exactly that identity.
 func TestTriggerStampsRunIDOntoProgress(t *testing.T) {
 	e := &fakeEngine{onRun: func(sink api.ProgressSink) { sink.SourceStarted("transcripts") }}
-	s := New(context.Background(), e, fakeProjects{})
+	s := New(context.Background(), e, fakeProjects{}, &fakeConns{})
 	sub := s.hub.subscribe()
 	defer sub.unsubscribe()
 
@@ -124,7 +147,7 @@ func TestTriggerStampsRunIDOntoProgress(t *testing.T) {
 // update-all triggers one run per registered project, with distinct runIDs.
 func TestUpdateAllTriggersEachProject(t *testing.T) {
 	e := &fakeEngine{}
-	s := New(context.Background(), e, fakeProjects{ids: []string{"a", "b", "c"}})
+	s := New(context.Background(), e, fakeProjects{ids: []string{"a", "b", "c"}}, &fakeConns{})
 
 	ids, err := s.updateAll()
 	if err != nil {
@@ -152,7 +175,7 @@ func TestRunsExecuteConcurrently(t *testing.T) {
 	entered := make(chan string, 2)
 	release := make(chan struct{})
 	e := &fakeEngine{entered: entered, release: release}
-	s := New(context.Background(), e, fakeProjects{})
+	s := New(context.Background(), e, fakeProjects{}, &fakeConns{})
 
 	s.trigger("a")
 	s.trigger("b")
@@ -179,7 +202,7 @@ func TestRunsExecuteConcurrently(t *testing.T) {
 // returns its runID.
 func TestHandleUpdateOneReturnsRunID(t *testing.T) {
 	e := &fakeEngine{}
-	s := New(context.Background(), e, fakeProjects{})
+	s := New(context.Background(), e, fakeProjects{}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodPost, "/update/p1", nil)
 	rec := httptest.NewRecorder()
@@ -206,7 +229,7 @@ func TestHandleUpdateOneReturnsRunID(t *testing.T) {
 // POST /update with no id runs every registered project.
 func TestHandleUpdateAllReturnsRunIDs(t *testing.T) {
 	e := &fakeEngine{}
-	s := New(context.Background(), e, fakeProjects{ids: []string{"a", "b"}})
+	s := New(context.Background(), e, fakeProjects{ids: []string{"a", "b"}}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodPost, "/update", nil)
 	rec := httptest.NewRecorder()
@@ -230,7 +253,7 @@ func TestHandleUpdateAllReturnsRunIDs(t *testing.T) {
 // GET /payload/{project} returns the composed manifest as text/markdown, with the
 // project id taken from the path.
 func TestHandlePayloadReturnsManifest(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodGet, "/payload/axiom", nil)
 	rec := httptest.NewRecorder()
@@ -249,7 +272,7 @@ func TestHandlePayloadReturnsManifest(t *testing.T) {
 
 // A compose error surfaces as 500 (not a panic or empty 200).
 func TestHandlePayloadErrorIs500(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{payloadErr: errors.New("boom")}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{payloadErr: errors.New("boom")}, fakeProjects{}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodGet, "/payload/axiom", nil)
 	rec := httptest.NewRecorder()
@@ -262,7 +285,7 @@ func TestHandlePayloadErrorIs500(t *testing.T) {
 
 // GET /projects returns the registry as a JSON array of {id, vaultPath}.
 func TestHandleListProjects(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"a", "b"}})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"a", "b"}}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodGet, "/projects", nil)
 	rec := httptest.NewRecorder()
@@ -286,7 +309,7 @@ func TestHandleListProjects(t *testing.T) {
 // POST /projects registers a new project from {id, vaultPath} — the UI's "New project".
 func TestHandleCreateProject(t *testing.T) {
 	vault := t.TempDir() // must be an existing directory
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 
 	body := fmt.Sprintf(`{"id":"newproj","vaultPath":%q}`, vault)
 	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(body))
@@ -301,7 +324,7 @@ func TestHandleCreateProject(t *testing.T) {
 // A duplicate id (already registered) is a 409, not a 500 or a silent overwrite.
 func TestHandleCreateProjectDuplicateIs409(t *testing.T) {
 	vault := t.TempDir()
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"taken"}})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"taken"}}, &fakeConns{})
 
 	body := fmt.Sprintf(`{"id":"taken","vaultPath":%q}`, vault)
 	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(body))
@@ -315,7 +338,7 @@ func TestHandleCreateProjectDuplicateIs409(t *testing.T) {
 
 // A vault path that isn't an existing directory is a 400 (caught before registration).
 func TestHandleCreateProjectBadVaultIs400(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodPost, "/projects", strings.NewReader(`{"id":"p","vaultPath":"/no/such/dir/xyzzy"}`))
 	rec := httptest.NewRecorder()
@@ -326,11 +349,128 @@ func TestHandleCreateProjectBadVaultIs400(t *testing.T) {
 	}
 }
 
+// GET /projects/{project}/lastrun returns the last run's per-source outcomes (incl. errors).
+func TestHandleLastRun(t *testing.T) {
+	rep := api.RunReport{Sources: []api.SourceReport{
+		{Key: "spec", Written: 0, Pulled: 0, Failed: 0, Errors: []string{"gdoc: boom"}},
+	}}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{lastRunReport: rep, lastReportOK: true}, &fakeConns{})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/p/lastrun", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got []struct {
+		Source string   `json:"source"`
+		Errors []string `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Source != "spec" || len(got[0].Errors) != 1 {
+		t.Fatalf("lastrun = %+v; want one source 'spec' with an error", got)
+	}
+}
+
+// A never-run project returns an empty array (not null, not an error).
+func TestHandleLastRunNeverRun(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
+	req := httptest.NewRequest(http.MethodGet, "/projects/p/lastrun", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("status %d body %q; want 200 []", rec.Code, rec.Body.String())
+	}
+}
+
+// Adding a source whose key already exists in the project is a 409.
+func TestHandleAddSourceDuplicateKeyIs409(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{
+		{Key: "spec", Type: "gdoc", Dest: "References"},
+	}}, &fakeConns{})
+
+	body := `{"key":"spec","dest":"References","type":"gdoc","config":{"doc_id":"x"}}`
+	req := httptest.NewRequest(http.MethodPost, "/projects/p/sources", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 for a duplicate source key", rec.Code)
+	}
+}
+
+// GET /connections returns each integration's auth state as JSON.
+func TestHandleListConnections(t *testing.T) {
+	conns := &fakeConns{list: []api.Connection{{Provider: "gdoc", Connected: true}, {Provider: "readai", Connected: false}}}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, conns)
+
+	req := httptest.NewRequest(http.MethodGet, "/connections", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	var got []struct {
+		Provider  string `json:"provider"`
+		Connected bool   `json:"connected"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Provider != "gdoc" || !got[0].Connected || got[1].Connected {
+		t.Fatalf("connections = %+v; want gdoc connected, readai not", got)
+	}
+}
+
+// POST /connect/{provider} begins that provider's connect and returns the consent URL.
+func TestHandleConnect(t *testing.T) {
+	conns := &fakeConns{}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, conns)
+
+	req := httptest.NewRequest(http.MethodPost, "/connect/gdoc", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		AuthorizeURL string `json:"authorizeUrl"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.AuthorizeURL == "" {
+		t.Fatal("response missing authorizeUrl")
+	}
+	if len(conns.begun) != 1 || conns.begun[0] != "gdoc" {
+		t.Fatalf("Begin calls = %v; want [gdoc] (provider from path)", conns.begun)
+	}
+}
+
+// A failed begin (already connecting, listener bind, etc.) surfaces as 502.
+func TestHandleConnectFailureIs502(t *testing.T) {
+	conns := &fakeConns{beginErr: errors.New("already connecting")}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, conns)
+
+	req := httptest.NewRequest(http.MethodPost, "/connect/gdoc", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502", rec.Code)
+	}
+}
+
 // GET /projects/{project} returns the project id + its flattened sources.
 func TestHandleGetProject(t *testing.T) {
 	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{
 		{Key: "axiom-calls", Type: "readai", Dest: "transcripts"},
-	}})
+	}}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodGet, "/projects/axiom", nil)
 	rec := httptest.NewRecorder()
@@ -358,7 +498,7 @@ func TestHandleGetArtifacts(t *testing.T) {
 	occ := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
 	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"axiom"}, artifacts: []api.ArtifactRef{
 		{SourceKey: "axiom-calls", SourceType: "readai", Path: "/vault/axiom/raw/transcripts/2026-07/m1.txt", Title: "Sync", OccurredAt: &occ},
-	}})
+	}}, &fakeConns{})
 
 	req := httptest.NewRequest(http.MethodGet, "/projects/axiom/artifacts", nil)
 	rec := httptest.NewRecorder()
