@@ -37,6 +37,8 @@ pub struct Artifact {
     pub title: String,
     #[serde(rename = "type")]
     pub kind: String, // source connector type (gdoc, readai, …)
+    #[serde(rename = "sourceKey", default)]
+    pub source_key: String,
     pub date: String,
 }
 
@@ -145,6 +147,31 @@ pub async fn artifacts(id: String) -> Result<Vec<Artifact>, String> {
         .json::<Vec<Artifact>>()
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn delete(url: String) -> Result<(), String> {
+    let resp = reqwest::Client::new()
+        .delete(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("server returned {}", resp.status()))
+    }
+}
+
+pub async fn disconnect(provider: String) -> Result<(), String> {
+    delete(format!("{SILT_API}/connect/{provider}")).await
+}
+
+pub async fn delete_project(id: String) -> Result<(), String> {
+    delete(format!("{SILT_API}/projects/{id}")).await
+}
+
+pub async fn delete_source(project: String, key: String) -> Result<(), String> {
+    delete(format!("{SILT_API}/projects/{project}/sources/{key}")).await
 }
 
 // trigger_update kicks off a run (fire-and-forget; the SSE stream reports progress).

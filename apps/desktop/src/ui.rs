@@ -165,6 +165,7 @@ fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Elemen
     let mut auth_url = use_signal(String::new); // shown while connecting so the user can pick the browser
     let mut show_link = use_signal(|| false); // the URL is collapsed by default
     let mut copied = use_signal(|| false);
+    let mut show_disc = use_signal(|| false); // disconnect confirmation
     let provider = conn.provider.clone();
 
     rsx! {
@@ -208,44 +209,71 @@ fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Elemen
             div { class: "card-right",
                 if conn.connected {
                     span { class: "pill-ok", "✓ connected" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| show_disc.set(true),
+                        "Disconnect"
+                    }
                 } else if connecting() {
                     span { class: "pill-updating", span { class: "spinner" } "connecting" }
                 } else {
                     button {
                         class: "btn-update",
-                        onclick: move |_| {
+                        onclick: {
                             let p = provider.clone();
-                            connecting.set(true);
-                            error.set(String::new());
-                            auth_url.set(String::new());
-                            show_link.set(false);
-                            copied.set(false);
-                            spawn(async move {
-                                match api::connect(p.clone()).await {
-                                    Ok(url) => {
-                                        auth_url.set(url.clone()); // surface it for manual open
-                                        // Attempt auto-open; if it lands in the wrong browser the
-                                        // link above lets the user open it where they're signed in.
-                                        let _ = open_url(&url);
-                                        match poll_connected(&p).await {
-                                            ConnectResult::Connected => on_changed.call(()),
-                                            ConnectResult::Failed(e) => error.set(e),
-                                            ConnectResult::TimedOut => {
-                                                if error().is_empty() {
-                                                    error.set("timed out waiting for authorization".into());
+                            move |_| {
+                                let p = p.clone();
+                                connecting.set(true);
+                                error.set(String::new());
+                                auth_url.set(String::new());
+                                show_link.set(false);
+                                copied.set(false);
+                                spawn(async move {
+                                    match api::connect(p.clone()).await {
+                                        Ok(url) => {
+                                            auth_url.set(url.clone()); // surface it for manual open
+                                            // Attempt auto-open; if it lands in the wrong browser the
+                                            // link above lets the user open it where they're signed in.
+                                            let _ = open_url(&url);
+                                            match poll_connected(&p).await {
+                                                ConnectResult::Connected => on_changed.call(()),
+                                                ConnectResult::Failed(e) => error.set(e),
+                                                ConnectResult::TimedOut => {
+                                                    if error().is_empty() {
+                                                        error.set("timed out waiting for authorization".into());
+                                                    }
                                                 }
                                             }
                                         }
+                                        Err(e) => error.set(e),
                                     }
-                                    Err(e) => error.set(e),
-                                }
-                                connecting.set(false);
-                                auth_url.set(String::new());
-                            });
+                                    connecting.set(false);
+                                    auth_url.set(String::new());
+                                });
+                            }
                         },
                         "Connect"
                     }
                 }
+            }
+        }
+
+        if show_disc() {
+            ConfirmModal {
+                message: format!("Disconnect {}? You'll need to reconnect (re-authorize in your browser) to sync it again.", provider_label(&conn.provider)),
+                confirm_label: "Disconnect".to_string(),
+                on_cancel: move |_| show_disc.set(false),
+                on_confirm: {
+                    let p = provider.clone();
+                    move |_| {
+                        show_disc.set(false);
+                        let p = p.clone();
+                        spawn(async move {
+                            let _ = api::disconnect(p).await;
+                            on_changed.call(());
+                        });
+                    }
+                },
             }
         }
     }
@@ -253,6 +281,8 @@ fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Elemen
 
 #[component]
 fn ProjectCard(project: Project, on_select: EventHandler<String>) -> Element {
+    let mut refresh = use_context::<Refresh>();
+    let mut show_confirm = use_signal(|| false);
     let id = project.id.clone();
     rsx! {
         div { class: "card", onclick: move |_| on_select.call(id.clone()),
@@ -265,7 +295,30 @@ fn ProjectCard(project: Project, on_select: EventHandler<String>) -> Element {
             }
             div { class: "card-right",
                 UpdateButton { id: project.id.clone() }
+                button {
+                    class: "icon-x",
+                    onclick: move |evt: Event<MouseData>| { evt.stop_propagation(); show_confirm.set(true); },
+                    "✕"
+                }
                 div { class: "chevron", "›" }
+            }
+        }
+        if show_confirm() {
+            ConfirmModal {
+                message: format!("Delete project \"{}\"? silt forgets it (config, index, history); the vault's raw/ files on disk are kept.", project.id),
+                confirm_label: "Delete project".to_string(),
+                on_cancel: move |_| show_confirm.set(false),
+                on_confirm: {
+                    let pid = project.id.clone();
+                    move |_| {
+                        show_confirm.set(false);
+                        let pid = pid.clone();
+                        spawn(async move {
+                            let _ = api::delete_project(pid).await;
+                            refresh.set(refresh() + 1);
+                        });
+                    }
+                },
             }
         }
     }
@@ -276,6 +329,7 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
     let mut refresh = use_context::<Refresh>();
     let mut show_form = use_signal(|| false);
     let mut show_payload = use_signal(|| false);
+    let mut pending_delete = use_signal(|| Option::<String>::None); // source key awaiting delete-confirm
 
     let did = id.clone();
     let detail = use_resource(move || {
@@ -296,14 +350,16 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
     };
     let dests: Vec<String> = sources.iter().map(|s| s.dest.clone()).collect();
 
-    // Per-dest-folder decorations for the tree: a many-doc source contributes its type
-    // pill to its folder; any never-synced source marks its folder "uninitialized".
-    // (Single-doc sources put their type pill on the file row instead.)
-    let mut folder_info: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    // Per-dest-folder decorations for the tree: (type pill, uninitialized, delete key).
+    // A many-doc source contributes its type pill + delete key to its folder; any
+    // never-synced source marks its folder "uninitialized". (Single-doc sources put both
+    // pill and ✕ on the file row instead.)
+    let mut folder_info: HashMap<String, (Option<String>, bool, Option<String>)> = HashMap::new();
     for s in &sources {
-        let e = folder_info.entry(s.dest.clone()).or_insert((None, false));
+        let e = folder_info.entry(s.dest.clone()).or_insert((None, false, None));
         if !is_single_doc(&s.kind) {
             e.0 = Some(s.kind.clone());
+            e.2 = Some(s.key.clone());
         }
         if !s.synced {
             e.1 = true;
@@ -353,12 +409,14 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
                                 key: "{name}",
                                 name: name.clone(),
                                 node: child.clone(),
-                                pill: folder_info.get(name).and_then(|(p, _)| p.clone()),
-                                uninit: folder_info.get(name).map(|(_, u)| *u).unwrap_or(false),
+                                pill: folder_info.get(name).and_then(|(p, _, _)| p.clone()),
+                                uninit: folder_info.get(name).map(|(_, u, _)| *u).unwrap_or(false),
+                                delete_key: folder_info.get(name).and_then(|(_, _, k)| k.clone()),
+                                on_delete_source: move |key| pending_delete.set(Some(key)),
                             }
                         }
                         for f in root.files.iter() {
-                            FileRow { key: "{f.name}", file: f.clone() }
+                            FileRow { key: "{f.name}", file: f.clone(), on_delete_source: move |key| pending_delete.set(Some(key)) }
                         }
                     }
                 }
@@ -367,6 +425,41 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
 
         if show_payload() {
             PayloadModal { id: id.clone(), on_close: move |_| show_payload.set(false) }
+        }
+
+        if let Some(key) = pending_delete() {
+            ConfirmModal {
+                message: format!("Delete source \"{key}\"? Its index is removed and it won't sync again; raw/ files already on disk are kept."),
+                confirm_label: "Delete source".to_string(),
+                on_cancel: move |_| pending_delete.set(None),
+                on_confirm: {
+                    let pid = id.clone();
+                    move |_| {
+                        pending_delete.set(None);
+                        let (pid, k) = (pid.clone(), key.clone());
+                        spawn(async move {
+                            let _ = api::delete_source(pid, k).await;
+                            refresh.set(refresh() + 1);
+                        });
+                    }
+                },
+            }
+        }
+    }
+}
+
+// ConfirmModal is a reusable destructive-action confirmation overlay.
+#[component]
+fn ConfirmModal(message: String, confirm_label: String, on_confirm: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "modal-overlay", onclick: move |_| on_cancel.call(()),
+            div { class: "modal confirm-modal", onclick: move |e: Event<MouseData>| e.stop_propagation(),
+                div { class: "confirm-msg", "{message}" }
+                div { class: "confirm-actions",
+                    button { class: "btn-ghost", onclick: move |_| on_cancel.call(()), "Cancel" }
+                    button { class: "btn-danger", onclick: move |_| on_confirm.call(()), "{confirm_label}" }
+                }
+            }
         }
     }
 }

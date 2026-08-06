@@ -6,6 +6,9 @@
 //   tree   — the raw/ folder-tree model + components
 //   ui     — the view components
 //   styles — the stylesheet
+use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
+use dioxus::desktop::tao::window::Theme;
+use dioxus::desktop::{Config, WindowBuilder};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
@@ -24,7 +27,20 @@ fn main() {
     // Start the Go engine as a sidecar so a single `cargo run` brings up the whole app.
     spawn_backend();
     wait_ready(Duration::from_secs(20));
-    dioxus::launch(App);
+
+    // Seamless titlebar (like Claude/VS Code): no separate bar — the traffic-light
+    // buttons float over our content, which extends full-height. Dark theme so the window
+    // chrome matches our dark UI; title set to "silt" for the app menu / cmd-tab but
+    // hidden from the (now transparent) titlebar.
+    let window = WindowBuilder::new()
+        .with_title("silt")
+        .with_theme(Some(Theme::Dark))
+        .with_titlebar_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_hidden(true);
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(Config::new().with_window(window))
+        .launch(App);
 }
 
 // engine_pid holds the sidecar's PID (0 = none) so the atexit hook can reap it. A
@@ -154,12 +170,24 @@ fn App() -> Element {
     rsx! {
         style { dangerous_inner_html: styles::CSS }
         div { class: "app",
+            // The header doubles as the window drag handle (there's no native titlebar):
+            // mousedown on empty header space starts a window drag; the clickable bits
+            // stop propagation so they act as buttons, not drag starts.
             header { class: "brand",
-                div { class: "brand-left", onclick: move |_| route.set(Route::Projects),
+                onmousedown: move |_| dioxus::desktop::window().drag(),
+                div {
+                    class: "brand-left",
+                    onmousedown: move |e| e.stop_propagation(),
+                    onclick: move |_| route.set(Route::Projects),
                     div { class: "wordmark", "silt" }
                     div { class: "tagline", "knowledge engine" }
                 }
-                button { class: "nav-link", onclick: move |_| route.set(Route::Integrations), "Integrations" }
+                button {
+                    class: "nav-link",
+                    onmousedown: move |e| e.stop_propagation(),
+                    onclick: move |_| route.set(Route::Integrations),
+                    "Integrations"
+                }
             }
             match route() {
                 Route::Projects => rsx! {

@@ -10,6 +10,8 @@
     <string>ai.silt.desktop</string>
     <key>CFBundleExecutable</key>
     <string>silt-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>icon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
