@@ -28,3 +28,6 @@ silt.db-shm
 
 # OAuth refresh tokens persisted next to the DB — secrets, never commit
 *-refresh.json
+
+# Assembled macOS .app bundle (build artifact; `make app` reassembles it)
+apps/desktop/silt.app/
