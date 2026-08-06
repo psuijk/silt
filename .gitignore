@@ -25,3 +25,6 @@ go.work.sum
 silt.db
 silt.db-wal
 silt.db-shm
+
+# OAuth refresh tokens persisted next to the DB — secrets, never commit
+*-refresh.json
