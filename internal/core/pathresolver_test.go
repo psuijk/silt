@@ -42,18 +42,18 @@ func TestResolve(t *testing.T) {
 			want:   "2026-07-20.md",
 		},
 		{
-			name:   "title is slugified",
+			name:   "title is filename-slugged (case preserved, spaces to _, specials dropped)",
 			dest:   "references",
 			layout: "{title}.md",
 			in:     ResolveInput{SourceID: "g1", Title: "ACME Weekly Sync!", FetchedAt: fetched},
-			want:   "references/acme-weekly-sync.md",
+			want:   "references/ACME_Weekly_Sync.md",
 		},
 		{
-			name:   "meta is slugified",
+			name:   "meta is filename-slugged",
 			dest:   "references",
 			layout: "{meta.author}.md",
 			in:     ResolveInput{SourceID: "g1", Metadata: map[string]string{"author": "Jane Doe"}, FetchedAt: fetched},
-			want:   "references/jane-doe.md",
+			want:   "references/Jane_Doe.md",
 		},
 		{
 			name:    "source_id traversal is rejected",

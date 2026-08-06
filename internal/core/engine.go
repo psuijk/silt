@@ -22,6 +22,10 @@ type Engine struct {
 	manifests    *api.Registry[api.ManifestWriter]
 	resolver     PathResolver
 	limiter      *Limiter
+	// defaultTransforms maps a fetched content MIME to a built-in transformer name applied
+	// when a source declares no transform of its own (e.g. docx → docx_to_md). Keeps the
+	// "obvious" conversions automatic while leaving the transform seam overridable.
+	defaultTransforms map[string]string
 }
 
 // NewEngine wires the engine's dependencies. The registries are the populated
@@ -36,14 +40,16 @@ func NewEngine(
 	transformers *api.Registry[api.Transformer],
 	manifests *api.Registry[api.ManifestWriter],
 	limiter *Limiter,
+	defaultTransforms map[string]string,
 ) *Engine {
 	return &Engine{
-		store:        store,
-		blobs:        blobs,
-		connectors:   connectors,
-		transformers: transformers,
-		manifests:    manifests,
-		limiter:      limiter,
+		store:             store,
+		blobs:             blobs,
+		connectors:        connectors,
+		defaultTransforms: defaultTransforms,
+		transformers:      transformers,
+		manifests:         manifests,
+		limiter:           limiter,
 	}
 }
 
@@ -270,11 +276,11 @@ func (e *Engine) applyItem(ctx context.Context, r *run, fctx folderCtx, src api.
 	fetchedAt := time.Now()
 
 	content := item
-	if src.Transform != nil { // v1: source transform only; folder defaults + cache retention are M6
-		t, err := e.resolveTransformer(src.Transform)
-		if err != nil {
-			return err
-		}
+	t, err := e.transformerFor(src, item) // explicit transform, else a MIME default (e.g. docx)
+	if err != nil {
+		return err
+	}
+	if t != nil {
 		content, err = t.Apply(ctx, item)
 		if err != nil {
 			return fmt.Errorf("transform: %w", err)
@@ -314,6 +320,24 @@ func (e *Engine) applyItem(ctx context.Context, r *run, fctx folderCtx, src api.
 		return fmt.Errorf("index: %w", err)
 	}
 	return nil
+}
+
+// transformerFor picks the transformer for an item: the source's explicitly declared
+// transform if any; otherwise a built-in default keyed by the fetched content's MIME
+// (e.g. a downloaded .docx → docx_to_md). Returns nil when neither applies — the fetched
+// bytes are then written verbatim.
+func (e *Engine) transformerFor(src api.SourceConfig, item api.RawContent) (api.Transformer, error) {
+	if src.Transform != nil { // v1: source transform only; folder defaults + cache retention are M6
+		return e.resolveTransformer(src.Transform)
+	}
+	if name, ok := e.defaultTransforms[item.MIME]; ok {
+		tr, ok := e.transformers.Get(name)
+		if !ok {
+			return nil, fmt.Errorf("no transformer registered for default %q", name)
+		}
+		return tr, nil
+	}
+	return nil, nil
 }
 
 // resolveTransformer maps a source's TransformConfig to a registered Transformer.
