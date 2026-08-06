@@ -31,3 +31,6 @@ silt.db-shm
 
 # Assembled macOS .app bundle (build artifact; `make app` reassembles it)
 apps/desktop/silt.app/
+
+# internal design docs — local only
+/docs/

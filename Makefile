@@ -39,5 +39,6 @@ app:
 	go build -o $(APP)/Contents/MacOS/silt-engine ./cmd/$(BINARY)
 	cargo build --manifest-path $(DESKTOP)/Cargo.toml
 	cp $(DESKTOP)/macos/Info.plist $(APP)/Contents/Info.plist
+	cp $(DESKTOP)/macos/icon.icns $(APP)/Contents/Resources/icon.icns
 	cp $(DESKTOP)/target/debug/silt-desktop $(APP)/Contents/MacOS/silt-desktop
 	@echo "built $(APP) — launch: open $(APP)"

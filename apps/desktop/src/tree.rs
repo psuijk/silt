@@ -15,7 +15,8 @@ pub struct FileLeaf {
     pub name: String,
     pub title: String,
     pub date: String,
-    pub kind: String, // source connector type (gdoc, readai, …)
+    pub kind: String,       // source connector type (gdoc, readai, …)
+    pub source_key: String, // owning source (for per-source delete)
 }
 
 // is_single_doc reports whether a source type produces ONE document per source (so its
@@ -44,6 +45,7 @@ pub fn build_tree(artifacts: &[Artifact], dests: &[String]) -> TreeNode {
             title: a.title.clone(),
             date: a.date.clone(),
             kind: a.kind.clone(),
+            source_key: a.source_key.clone(),
         });
     }
     for dest in dests {
@@ -71,13 +73,22 @@ fn leaf_label(f: &FileLeaf) -> String {
 // top-level source-dest folder — a multi-doc source's folder carries its type pill, and
 // any never-synced source's folder carries an "uninitialized" pill. Nested folders pass
 // pill: None / uninit: false.
+// delete_key: set on a many-doc source's folder — its ✕ removes that source.
+// on_delete_source: raised with a source key when a ✕ is clicked (the parent confirms).
 #[component]
-pub fn Folder(name: String, node: TreeNode, pill: Option<String>, uninit: bool) -> Element {
+pub fn Folder(
+    name: String,
+    node: TreeNode,
+    pill: Option<String>,
+    uninit: bool,
+    delete_key: Option<String>,
+    on_delete_source: EventHandler<String>,
+) -> Element {
     let mut open = use_signal(|| true);
     let count = doc_count(&node);
 
     // The header + all nested children, rendered once; a source-owned folder then wraps
-    // this whole block in a colored outline box (below).
+    // this whole block in a soft gray backing (below).
     let inner = rsx! {
         div { class: "folder-header", onclick: move |_| open.set(!open()),
             span { class: "caret", if open() { "▾" } else { "▸" } }
@@ -89,14 +100,24 @@ pub fn Folder(name: String, node: TreeNode, pill: Option<String>, uninit: bool) 
             if uninit {
                 span { class: "pill-uninit", "uninitialized" }
             }
+            if let Some(k) = delete_key.clone() {
+                button {
+                    class: "icon-x",
+                    onclick: move |evt: Event<MouseData>| {
+                        evt.stop_propagation();
+                        on_delete_source.call(k.clone());
+                    },
+                    "✕"
+                }
+            }
         }
         if open() {
             div { class: "folder-children",
                 for (cname, child) in node.folders.iter() {
-                    Folder { key: "{cname}", name: cname.clone(), node: child.clone(), pill: None, uninit: false }
+                    Folder { key: "{cname}", name: cname.clone(), node: child.clone(), pill: None, uninit: false, delete_key: None, on_delete_source }
                 }
                 for f in node.files.iter() {
-                    FileRow { key: "{f.name}", file: f.clone() }
+                    FileRow { key: "{f.name}", file: f.clone(), on_delete_source }
                 }
             }
         }
@@ -113,7 +134,9 @@ pub fn Folder(name: String, node: TreeNode, pill: Option<String>, uninit: bool) 
 }
 
 #[component]
-pub fn FileRow(file: FileLeaf) -> Element {
+pub fn FileRow(file: FileLeaf, on_delete_source: EventHandler<String>) -> Element {
+    // A single-doc source (gdoc) IS this file, so its ✕ deletes the source.
+    let deletable = is_single_doc(&file.kind) && !file.source_key.is_empty();
     rsx! {
         div { class: "file-row",
             span { class: "file-dot" }
@@ -128,6 +151,19 @@ pub fn FileRow(file: FileLeaf) -> Element {
                     span { class: "src-pill src-pill-{file.kind}", "{file.kind}" }
                 }
                 span { class: "file-date muted", "{file.date}" }
+            }
+            if deletable {
+                button {
+                    class: "icon-x",
+                    onclick: {
+                        let k = file.source_key.clone();
+                        move |evt: Event<MouseData>| {
+                            evt.stop_propagation();
+                            on_delete_source.call(k.clone());
+                        }
+                    },
+                    "✕"
+                }
             }
         }
     }

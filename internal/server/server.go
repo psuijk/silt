@@ -37,6 +37,8 @@ type projectStore interface {
 	LastRunReport(project string) (api.RunReport, bool, error)             // last run's per-source outcomes
 	RegisterProject(p api.Project) error                                   // config-write (create project)
 	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
+	DeleteProject(id string) error                                         // remove a project + its data
+	DeleteSourceData(project, sourceKey string) error                      // remove a source's index + cursor
 }
 
 // connections is the slice of the OAuth connection manager the server needs: list each
@@ -45,6 +47,7 @@ type projectStore interface {
 type connections interface {
 	List() []api.Connection
 	Begin(provider string) (authorizeURL string, err error)
+	Disconnect(provider string) error
 }
 
 // Server is the serve-layer HTTP adapter (§9). It owns the progress hub and the
@@ -75,11 +78,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
 	s.mux.HandleFunc("POST /projects", s.handleCreateProject)   // config-write: create a project
 	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
+	s.mux.HandleFunc("DELETE /projects/{project}", s.handleDeleteProject) // remove a project + its data
 	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
 	s.mux.HandleFunc("GET /projects/{project}/lastrun", s.handleLastRun)        // last run's per-source outcomes
 	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
+	s.mux.HandleFunc("DELETE /projects/{project}/sources/{key}", s.handleDeleteSource) // remove a source
 	s.mux.HandleFunc("GET /connections", s.handleListConnections) // integration auth state
 	s.mux.HandleFunc("POST /connect/{provider}", s.handleConnect) // run a provider's OAuth connect
+	s.mux.HandleFunc("DELETE /connect/{provider}", s.handleDisconnect) // clear a provider's connection
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
@@ -174,6 +180,72 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"authorizeUrl": authURL})
+}
+
+// handleDisconnect clears a provider's connection (DELETE /connect/{provider}).
+func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	if err := s.conns.Disconnect(r.PathValue("provider")); err != nil {
+		http.Error(w, "disconnect: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDeleteProject removes a project and all its data (DELETE /projects/{project}).
+// The vault's raw/ files on disk are left in place.
+func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteProject(r.PathValue("project")); err != nil {
+		http.Error(w, "delete project: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDeleteSource removes a source from a project (DELETE /projects/{project}/sources/
+// {key}): drops it from the config and deletes its index + cursor. raw/ files are left.
+func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
+	project, key := r.PathValue("project"), r.PathValue("key")
+	cfg, err := s.store.LoadConfig(project)
+	if err != nil {
+		http.Error(w, "delete source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !removeSource(&cfg.Raw, key) {
+		http.Error(w, "delete source: no source "+key+" in this project", http.StatusNotFound)
+		return
+	}
+	if err := s.store.SaveConfig(project, cfg); err != nil {
+		http.Error(w, "delete source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := s.store.DeleteSourceData(project, key); err != nil {
+		http.Error(w, "delete source: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// removeSource deletes the source with the given key from anywhere in the folder tree,
+// reporting whether it was found.
+func removeSource(root *api.FolderConfig, key string) bool {
+	found := false
+	var walk func(*api.FolderConfig)
+	walk = func(f *api.FolderConfig) {
+		kept := f.Sources[:0]
+		for _, src := range f.Sources {
+			if src.Key == key {
+				found = true
+				continue
+			}
+			kept = append(kept, src)
+		}
+		f.Sources = kept
+		for i := range f.Folders {
+			walk(&f.Folders[i])
+		}
+	}
+	walk(root)
+	return found
 }
 
 // projectJSON / sourceJSON are the read-model the UI consumes — deliberately small
@@ -278,10 +350,11 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 }
 
 type artifactJSON struct {
-	Path  string `json:"path"`  // vault-relative, e.g. "raw/transcripts/2026-07/x.txt"
-	Title string `json:"title"` // human label (may be empty)
-	Type  string `json:"type"`  // source connector type (readai, gdoc, …)
-	Date  string `json:"date"`  // OccurredAt (else FetchedAt), YYYY-MM-DD
+	Path      string `json:"path"`      // vault-relative, e.g. "raw/transcripts/2026-07/x.txt"
+	Title     string `json:"title"`     // human label (may be empty)
+	Type      string `json:"type"`      // source connector type (readai, gdoc, …)
+	SourceKey string `json:"sourceKey"` // owning source key (for per-source actions)
+	Date      string `json:"date"`      // OccurredAt (else FetchedAt), YYYY-MM-DD
 }
 
 // handleGetArtifacts returns a project's indexed documents (GET /projects/{project}/
@@ -309,7 +382,7 @@ func (s *Server) handleGetArtifacts(w http.ResponseWriter, r *http.Request) {
 		if ref.OccurredAt != nil {
 			when = *ref.OccurredAt
 		}
-		out = append(out, artifactJSON{Path: path, Title: ref.Title, Type: ref.SourceType, Date: when.Format("2006-01-02")})
+		out = append(out, artifactJSON{Path: path, Title: ref.Title, Type: ref.SourceType, SourceKey: ref.SourceKey, Date: when.Format("2006-01-02")})
 	}
 	writeJSON(w, out)
 }

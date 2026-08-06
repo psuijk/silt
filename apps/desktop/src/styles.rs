@@ -28,9 +28,11 @@ html, body {
 .muted { color: var(--muted); }
 
 /* zoom scales the whole UI up slightly (keeps every proportion; px-based layout) */
-.app { max-width: 680px; margin: 0 auto; padding: 40px 24px 64px; zoom: 1.15; }
+.app { max-width: 680px; margin: 0 auto; padding: 0 24px 64px; zoom: 1.15; }
 
-.brand { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 28px; }
+/* the header is the window drag handle (no native titlebar); its padding-top gives a
+   generous grab band that also clears the floating traffic-light buttons */
+.brand { display: flex; align-items: baseline; justify-content: space-between; padding-top: 46px; margin-bottom: 28px; }
 .brand-left { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
 .wordmark {
   font-size: 24px; font-weight: 700; letter-spacing: -0.02em;
@@ -163,6 +165,24 @@ select.input {
   font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 8px; cursor: pointer; transition: all 0.14s;
 }
 .btn-ghost:hover { color: var(--text); border-color: var(--border-hover); }
+.btn-danger {
+  background: rgba(244, 113, 116, 0.14); color: var(--danger); border: 1px solid transparent;
+  font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 8px; cursor: pointer; transition: all 0.14s;
+}
+.btn-danger:hover { background: var(--danger); color: #fff; }
+
+/* ✕ delete affordance: hidden until its row/card is hovered */
+.icon-x {
+  background: none; border: none; color: var(--faint); cursor: pointer; font-size: 12px;
+  padding: 2px 6px; border-radius: 6px; opacity: 0; transition: opacity 0.12s, color 0.12s; flex-shrink: 0;
+}
+.card:hover .icon-x, .folder-header:hover .icon-x, .file-row:hover .icon-x { opacity: 0.65; }
+.icon-x:hover { opacity: 1; color: var(--danger); background: rgba(244, 113, 116, 0.12); }
+
+/* confirmation modal */
+.confirm-modal { max-width: 400px; padding: 20px; }
+.confirm-msg { font-size: 13.5px; line-height: 1.5; color: var(--text); margin-bottom: 18px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
 
 /* source-type pill in the doc tree (folder for many-doc sources, file for single-doc) +
    the "uninitialized" marker on a never-synced source's folder */
