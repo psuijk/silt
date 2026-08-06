@@ -27,7 +27,8 @@ html, body {
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
 
-.app { max-width: 680px; margin: 0 auto; padding: 40px 24px 64px; }
+/* zoom scales the whole UI up slightly (keeps every proportion; px-based layout) */
+.app { max-width: 680px; margin: 0 auto; padding: 40px 24px 64px; zoom: 1.15; }
 
 .brand { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 28px; }
 .brand-left { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
@@ -162,6 +163,38 @@ select.input {
   font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 8px; cursor: pointer; transition: all 0.14s;
 }
 .btn-ghost:hover { color: var(--text); border-color: var(--border-hover); }
+
+/* source-type pill in the doc tree (folder for many-doc sources, file for single-doc) +
+   the "uninitialized" marker on a never-synced source's folder */
+.src-pill { font-size: 10.5px; font-weight: 600; color: var(--faint); background: var(--surface); padding: 1px 8px; border-radius: 6px; flex-shrink: 0; }
+/* source-type pill colors: gdoc blue, readai purple, local green */
+.src-pill-gdoc { color: #6ea8fe; background: rgba(110, 168, 254, 0.15); }
+.src-pill-readai { color: #b6a9ff; background: rgba(139, 124, 246, 0.17); }
+.src-pill-local { color: #63d29b; background: rgba(99, 210, 155, 0.15); }
+.pill-uninit { color: #e0a63a; background: rgba(224, 166, 58, 0.13); font-size: 10.5px; font-weight: 600; padding: 1px 8px; border-radius: 10px; white-space: nowrap; flex-shrink: 0; }
+/* folder pills right-align (line up with the file pills down the right edge) */
+.folder-header .src-pill, .folder-header .pill-uninit { margin-left: auto; }
+.folder-header .src-pill ~ .pill-uninit { margin-left: 0; }
+/* a source-owned folder gets a soft gray backing over the whole block (header + every
+   document under it) — the hover shade, extended to cover the entire source */
+.src-box { background: var(--surface); border-radius: 10px; padding: 3px; margin: 4px 0; }
+.src-box > .folder-children { border-left-color: transparent; }
+/* hovering the source's top row highlights the WHOLE backed group (not just its bar) —
+   signalling you're hovering the entire source; inner rows still highlight individually */
+.src-box:has(> .folder-header:hover) { background: var(--surface-hover); }
+.src-box > .folder-header:hover { background: transparent; }
+.src-box .folder-children .folder-header:hover, .src-box .file-row:hover { background: var(--surface-hover); }
+/* file row: pill stacked above the date, right-aligned */
+.file-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0; }
+
+/* payload modal */
+.modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; padding: 40px; z-index: 50; }
+.modal { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 720px; max-height: 80vh; display: flex; flex-direction: column; overflow: hidden; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.modal-title { font-weight: 650; font-size: 14px; }
+.modal-close { background: none; border: none; color: var(--muted); font-size: 15px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.modal-close:hover { color: var(--text); background: var(--bg); }
+.modal-payload { margin: 0; padding: 16px; overflow: auto; font-size: 12px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; }
 
 /* last-run log (per-source outcome + errors) */
 .runlog { display: flex; flex-direction: column; gap: 4px; margin-bottom: 22px; }

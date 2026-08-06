@@ -15,6 +15,13 @@ pub struct FileLeaf {
     pub name: String,
     pub title: String,
     pub date: String,
+    pub kind: String, // source connector type (gdoc, readai, …)
+}
+
+// is_single_doc reports whether a source type produces ONE document per source (so its
+// type pill belongs on the file row) vs many (pill belongs on the containing folder).
+pub fn is_single_doc(kind: &str) -> bool {
+    kind == "gdoc"
 }
 
 // build_tree nests artifacts by their raw/ path (leading "raw/" stripped) and also
@@ -36,6 +43,7 @@ pub fn build_tree(artifacts: &[Artifact], dests: &[String]) -> TreeNode {
             name: file[0].to_string(),
             title: a.title.clone(),
             date: a.date.clone(),
+            kind: a.kind.clone(),
         });
     }
     for dest in dests {
@@ -59,27 +67,48 @@ fn leaf_label(f: &FileLeaf) -> String {
     }
 }
 
+// Folder renders one folder. pill (a source type) and uninit are set only on a
+// top-level source-dest folder — a multi-doc source's folder carries its type pill, and
+// any never-synced source's folder carries an "uninitialized" pill. Nested folders pass
+// pill: None / uninit: false.
 #[component]
-pub fn Folder(name: String, node: TreeNode) -> Element {
+pub fn Folder(name: String, node: TreeNode, pill: Option<String>, uninit: bool) -> Element {
     let mut open = use_signal(|| true);
     let count = doc_count(&node);
 
-    rsx! {
+    // The header + all nested children, rendered once; a source-owned folder then wraps
+    // this whole block in a colored outline box (below).
+    let inner = rsx! {
         div { class: "folder-header", onclick: move |_| open.set(!open()),
             span { class: "caret", if open() { "▾" } else { "▸" } }
             span { class: "folder-name", "{name}" }
             span { class: "folder-count", "{count}" }
+            if let Some(p) = pill.clone() {
+                span { class: "src-pill src-pill-{p}", "{p}" }
+            }
+            if uninit {
+                span { class: "pill-uninit", "uninitialized" }
+            }
         }
         if open() {
             div { class: "folder-children",
                 for (cname, child) in node.folders.iter() {
-                    Folder { key: "{cname}", name: cname.clone(), node: child.clone() }
+                    Folder { key: "{cname}", name: cname.clone(), node: child.clone(), pill: None, uninit: false }
                 }
                 for f in node.files.iter() {
                     FileRow { key: "{f.name}", file: f.clone() }
                 }
             }
         }
+    };
+
+    // A many-doc source owns the whole folder: while EXPANDED, give the whole block a
+    // soft gray backing so the header + every document under it read as one source. When
+    // collapsed it's just a normal folder row (with the usual hover).
+    if pill.is_some() && open() {
+        rsx! { div { class: "src-box", {inner} } }
+    } else {
+        inner
     }
 }
 
@@ -92,7 +121,14 @@ pub fn FileRow(file: FileLeaf) -> Element {
                 div { class: "file-title", "{leaf_label(&file)}" }
                 div { class: "file-name mono", "{file.name}" }
             }
-            span { class: "file-date muted", "{file.date}" }
+            // Right column: a single-doc source (gdoc) shows its type pill stacked above
+            // the date; many-doc sources show the pill on the folder instead.
+            div { class: "file-right",
+                if is_single_doc(&file.kind) {
+                    span { class: "src-pill src-pill-{file.kind}", "{file.kind}" }
+                }
+                span { class: "file-date muted", "{file.date}" }
+            }
         }
     }
 }
