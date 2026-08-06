@@ -9,7 +9,7 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -67,29 +67,23 @@ fn spawn_backend() {
         eprintln!("silt-desktop: :8080 already serving — attaching to it, not spawning");
         return;
     }
-    // The repo root, resolved at build time so it doesn't depend on the launch cwd.
+    // The repo root, resolved at build time so it doesn't depend on the launch cwd — the
+    // engine runs here so its silt.db / .env are stable across launches.
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let bin = std::env::temp_dir().join("silt-serve");
 
-    // Build the binary and run it directly — NOT `go run`, whose grandchild server would
-    // survive a kill of the wrapper. One child = the server, so the reaper's kill lands.
-    eprintln!("silt-desktop: building silt engine…");
-    let built = Command::new("go")
-        .args(["build", "-o"])
-        .arg(&bin)
-        .arg("./cmd/silt")
-        .current_dir(&repo_root)
-        .status();
-    match built {
-        Ok(s) if s.success() => {}
-        _ => {
-            eprintln!("silt-desktop: `go build` failed — start `silt serve` manually");
-            return;
-        }
-    }
+    // Prefer an engine binary bundled next to this executable (the .app case): it needs
+    // neither `go` nor a terminal's PATH, so launching from the Dock works. Otherwise
+    // build from source via `go` (the `cargo run` dev path).
+    let bin = match bundled_engine() {
+        Some(b) => b,
+        None => match build_engine(&repo_root) {
+            Some(b) => b,
+            None => return,
+        },
+    };
 
-    // Run from the repo root so the engine's default silt.db path is stable across
-    // launches. Stdio is inherited, so engine logs share this terminal.
+    // Run the binary directly — NOT `go run`, whose grandchild server would survive a
+    // kill of the wrapper. One child = the server, so the reaper's kill lands.
     match Command::new(&bin).current_dir(&repo_root).spawn() {
         Ok(child) => {
             ENGINE_PID.store(child.id() as i32, Ordering::SeqCst);
@@ -97,6 +91,33 @@ fn spawn_backend() {
             eprintln!("silt-desktop: started silt engine (pid {})", child.id());
         }
         Err(e) => eprintln!("silt-desktop: spawn engine: {e}"),
+    }
+}
+
+// bundled_engine returns a pre-built engine binary shipped next to this executable
+// (silt.app/Contents/MacOS/silt-engine), if present.
+fn bundled_engine() -> Option<PathBuf> {
+    let sib = std::env::current_exe().ok()?.parent()?.join("silt-engine");
+    sib.exists().then_some(sib)
+}
+
+// build_engine builds the Go engine from source into a temp path — the `cargo run` dev
+// path. Returns None (after logging) if `go` isn't available or the build fails.
+fn build_engine(repo_root: &Path) -> Option<PathBuf> {
+    let bin = std::env::temp_dir().join("silt-serve");
+    eprintln!("silt-desktop: building silt engine…");
+    let built = Command::new("go")
+        .args(["build", "-o"])
+        .arg(&bin)
+        .arg("./cmd/silt")
+        .current_dir(repo_root)
+        .status();
+    match built {
+        Ok(s) if s.success() => Some(bin),
+        _ => {
+            eprintln!("silt-desktop: `go build` failed — start `silt serve` manually");
+            None
+        }
     }
 }
 

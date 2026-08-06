@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -90,6 +91,48 @@ func TestAuthorizeHappyPath(t *testing.T) {
 func hash(s string) []byte {
 	h := sha256.Sum256([]byte(s))
 	return h[:]
+}
+
+// With a Register hook (dynamic client registration), the minted client creds flow into
+// both the authorize URL (client_id) and the token exchange (basic auth).
+func TestAuthorizeUsesDynamicRegistration(t *testing.T) {
+	var basic string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, _ := r.BasicAuth()
+		basic = u + ":" + p
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"at","refresh_token":"rt","expires_in":3600}`))
+	}))
+	defer ts.Close()
+
+	var gotRedirect string
+	cfg := AuthCodeConfig{
+		AuthURL:  "http://auth.invalid/authorize",
+		TokenURL: ts.URL,
+		Auth:     AuthBasic,
+		Scopes:   []string{"meeting:read"},
+		Register: func(_ context.Context, redirectURI string) (string, string, error) {
+			gotRedirect = redirectURI // the exact loopback URI is handed to registration
+			return "dyn-id", "dyn-secret", nil
+		},
+	}
+	var authURL url.URL
+	tok, err := cfg.Authorize(context.Background(), redirectingOpener(t, "the-code", &authURL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.Refresh != "rt" {
+		t.Fatalf("refresh = %q, want rt", tok.Refresh)
+	}
+	if authURL.Query().Get("client_id") != "dyn-id" {
+		t.Fatalf("authorize client_id = %q, want the registered dyn-id", authURL.Query().Get("client_id"))
+	}
+	if basic != "dyn-id:dyn-secret" {
+		t.Fatalf("exchange basic auth = %q, want dyn-id:dyn-secret", basic)
+	}
+	if gotRedirect == "" || !strings.HasPrefix(gotRedirect, "http://127.0.0.1:") {
+		t.Fatalf("registration got redirect %q, want a loopback URI", gotRedirect)
+	}
 }
 
 // A callback whose state doesn't match the one we issued is rejected (CSRF guard).

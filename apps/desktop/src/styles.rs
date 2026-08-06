@@ -43,6 +43,17 @@ html, body {
 }
 .nav-link:hover { color: var(--text); background: var(--surface); border-color: var(--border); }
 .pill-ok { color: var(--accent); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.authlink { margin-top: 10px; }
+.authlink-toggle { background: none; border: none; color: var(--muted); font-size: 12px; cursor: pointer; padding: 0; }
+.authlink-toggle:hover { color: var(--text); }
+.authlink-hint { color: var(--muted); font-size: 12px; margin: 6px 0 5px; }
+.authlink-row { display: flex; align-items: flex-start; gap: 8px; }
+.authlink-url {
+  flex: 1; font-size: 11.5px; color: var(--accent); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
+  user-select: all; word-break: break-all; line-height: 1.5;
+}
+.authlink-copy { flex-shrink: 0; align-self: flex-start; }
 
 .list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .list-head .section-label { margin-bottom: 0; }

@@ -386,6 +386,32 @@ func TestHandleLastRunNeverRun(t *testing.T) {
 	}
 }
 
+// Omitting the key auto-generates one (the UI no longer asks for a key).
+func TestHandleAddSourceGeneratesKey(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
+	body := `{"dest":"transcripts","type":"readai","config":{"folder":"Banks Construction"}}`
+	req := httptest.NewRequest(http.MethodPost, "/projects/p/sources", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201 (key auto-generated); body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// uniqueSourceKey derives a readable key and de-duplicates it.
+func TestUniqueSourceKey(t *testing.T) {
+	withBanks := api.ProjectConfig{Raw: api.FolderConfig{Sources: []api.SourceConfig{{Key: "banks-construction"}}}}
+	if k := uniqueSourceKey(withBanks, "readai", "transcripts", map[string]string{"folder": "Banks Construction"}); k != "banks-construction-2" {
+		t.Fatalf("key = %q, want banks-construction-2 (readai folder, deduped)", k)
+	}
+	if k := uniqueSourceKey(api.ProjectConfig{}, "gdoc", "References", nil); k != "references" {
+		t.Fatalf("key = %q, want references (falls back to dest)", k)
+	}
+	if k := uniqueSourceKey(api.ProjectConfig{}, "local", "", nil); k != "local" {
+		t.Fatalf("key = %q, want local (falls back to type)", k)
+	}
+}
+
 // Adding a source whose key already exists in the project is a 409.
 func TestHandleAddSourceDuplicateKeyIs409(t *testing.T) {
 	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{

@@ -82,12 +82,20 @@ func New(cfg Config) (*RefreshSource, error) {
 	}
 	refresh := cfg.SeedRefresh
 	if cfg.TokenPath != "" {
-		persisted, err := loadRefresh(cfg.TokenPath)
+		p, err := loadPersisted(cfg.TokenPath)
 		if err != nil {
 			return nil, err
 		}
-		if persisted != "" {
-			refresh = persisted
+		if p.RefreshToken != "" {
+			refresh = p.RefreshToken
+		}
+		// Persisted client creds win over cfg — needed for a dynamically-registered
+		// client (Read.ai) whose creds aren't in env/config and must survive restarts.
+		if p.ClientID != "" {
+			cfg.ClientID = p.ClientID
+		}
+		if p.ClientSecret != "" {
+			cfg.ClientSecret = p.ClientSecret
 		}
 	}
 	return &RefreshSource{cfg: cfg, refresh: refresh}, nil
@@ -159,23 +167,36 @@ func (s *RefreshSource) refreshLocked(ctx context.Context) error {
 	return nil
 }
 
-// persist writes the current refresh token to TokenPath. No-op when TokenPath is empty
-// (in-memory mode).
+// persist writes the current client creds + refresh token to TokenPath. Client creds are
+// included so a dynamically-registered client survives restarts (they don't change on
+// rotation; the refresh token does). No-op when TokenPath is empty (in-memory mode).
 func (s *RefreshSource) persist() error {
 	if s.cfg.TokenPath == "" {
 		return nil
 	}
-	return writeRefreshFile(s.cfg.TokenPath, s.refresh)
+	return writeToken(s.cfg.TokenPath, persistedToken{
+		ClientID:     s.cfg.ClientID,
+		ClientSecret: s.cfg.ClientSecret,
+		RefreshToken: s.refresh,
+	})
 }
 
-// WriteRefresh durably stores a refresh token at path (atomic temp+rename, 0600 — it is
-// a secret). The connect flow calls it to persist a freshly-minted token before handing
-// it to a RefreshSource, so the connection survives a restart even before any rotation.
-func WriteRefresh(path, token string) error { return writeRefreshFile(path, token) }
+// WriteRefresh durably stores just a refresh token (pre-registered clients, whose creds
+// come from env/config).
+func WriteRefresh(path, token string) error {
+	return writeToken(path, persistedToken{RefreshToken: token})
+}
 
-// writeRefreshFile is the shared atomic-write behind persist + WriteRefresh.
-func writeRefreshFile(path, token string) error {
-	data, err := json.Marshal(persistedToken{RefreshToken: token})
+// WriteToken durably stores client creds + refresh token — the connect flow uses it so a
+// dynamically-registered client (Read.ai) can refresh after a restart without re-
+// registering.
+func WriteToken(path, clientID, clientSecret, refresh string) error {
+	return writeToken(path, persistedToken{ClientID: clientID, ClientSecret: clientSecret, RefreshToken: refresh})
+}
+
+// writeToken is the shared atomic-write (temp+rename, 0600 — it is a secret).
+func writeToken(path string, p persistedToken) error {
+	data, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -202,29 +223,32 @@ func writeRefreshFile(path, token string) error {
 // HasRefresh reports whether a persisted refresh token exists at path — used to show a
 // provider as already "connected" at boot without exercising the token endpoint.
 func HasRefresh(path string) bool {
-	tok, err := loadRefresh(path)
-	return err == nil && tok != ""
+	p, err := loadPersisted(path)
+	return err == nil && p.RefreshToken != ""
 }
 
-// loadRefresh reads a persisted refresh token; a missing file is not an error (first
-// boot — the caller falls back to the env seed).
-func loadRefresh(tokenPath string) (string, error) {
+// loadPersisted reads the persisted token file; a missing file is not an error (first
+// boot — the caller falls back to the env seed / config creds).
+func loadPersisted(tokenPath string) (persistedToken, error) {
 	data, err := os.ReadFile(tokenPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return persistedToken{}, nil
 	}
 	if err != nil {
-		return "", err
+		return persistedToken{}, err
 	}
 	var p persistedToken
 	if err := json.Unmarshal(data, &p); err != nil {
-		return "", fmt.Errorf("oauth: parse token file %s: %w", tokenPath, err)
+		return persistedToken{}, fmt.Errorf("oauth: parse token file %s: %w", tokenPath, err)
 	}
-	return p.RefreshToken, nil
+	return p, nil
 }
 
-// persistedToken is the on-disk shape of the durable refresh token.
+// persistedToken is the on-disk shape of a durable credential: the refresh token, plus
+// the client creds for a dynamically-registered client (omitted for pre-registered ones).
 type persistedToken struct {
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
 	RefreshToken string `json:"refresh_token"`
 }
 

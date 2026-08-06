@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +115,74 @@ func TestConnectEndToEnd(t *testing.T) {
 	}
 	if tok != "at2" {
 		t.Fatalf("token = %q, want at2 (from refresh grant)", tok)
+	}
+}
+
+// A dynamic-registration provider (Read.ai style): connect registers a client, persists
+// the minted client creds + refresh, and a fresh manager auto-connects from that file —
+// refreshing with the persisted dynamic creds, no re-registration.
+func TestConnectDynamicRegistration(t *testing.T) {
+	ts := tokenServer(t)
+	defer ts.Close()
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"client_id":"dyn-cid","client_secret":"dyn-sec"}`))
+	}))
+	defer reg.Close()
+
+	path := filepath.Join(t.TempDir(), "readai.json")
+	p := Provider{
+		Name: "readai",
+		Auth: oauth.AuthCodeConfig{
+			AuthURL:  "http://auth.invalid/authorize",
+			TokenURL: ts.URL,
+			Auth:     oauth.AuthBasic,
+			Scopes:   []string{"meeting:read"},
+			Register: oauth.DynamicRegister(ts.Client(), reg.URL, "silt", []string{"meeting:read"}),
+		},
+		TokenURL:  ts.URL,
+		TokenPath: path,
+	}
+
+	m := New(context.Background(), ts.Client(), 5*time.Second)
+	src, err := m.Register(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authURL, err := m.Begin("readai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playRedirect(t, authURL, "the-code")
+	if !waitConnected(src) {
+		t.Fatal("not connected after redirect")
+	}
+
+	// The persisted file carries the DYNAMIC client creds (needed to refresh later).
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "dyn-cid") || !strings.Contains(string(data), "dyn-sec") {
+		t.Fatalf("persisted file missing dynamic client creds: %s", data)
+	}
+
+	// Boot: a fresh manager over the same path auto-connects and can refresh with the
+	// persisted dynamic creds — no browser, no re-registration.
+	m2 := New(context.Background(), ts.Client(), time.Second)
+	src2, err := m2.Register(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !src2.Connected() {
+		t.Fatal("fresh manager did not auto-connect from persisted dynamic creds")
+	}
+	tok, err := src2.Token(context.Background()) // refresh grant with persisted creds
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok != "at2" {
+		t.Fatalf("token = %q, want at2 (refresh with persisted dynamic creds)", tok)
 	}
 }
 

@@ -86,12 +86,17 @@ fn provider_label(p: &str) -> &str {
     }
 }
 
-// open_url opens a URL in the user's default browser. It runs from the GUI app (not the
-// engine), so consent lands in the real browser session.
+// open_url opens a URL in the user's default browser (system LaunchServices handler), so
+// OAuth consent lands in their real logged-in browser session.
+//
+// It invokes the opener by ABSOLUTE PATH on purpose: silt is often launched from a
+// terminal/manager (e.g. cmux) that shims `open` into PATH to capture URLs into its own
+// pane. A bare `Command::new("open")` would hit that shim; `/usr/bin/open` bypasses it
+// and goes straight to the OS default browser.
 fn open_url(u: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(u).spawn().map(|_| ())
+        std::process::Command::new("/usr/bin/open").arg(u).spawn().map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
@@ -102,28 +107,64 @@ fn open_url(u: &str) -> std::io::Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(u).spawn().map(|_| ())
+        std::process::Command::new("/usr/bin/xdg-open").arg(u).spawn().map(|_| ())
     }
 }
 
-// poll_connected polls /connections until the given provider reports connected, or a
-// ~3-minute deadline elapses (matching the backend's connect timeout).
-async fn poll_connected(provider: &str) -> bool {
+// copy_to_clipboard copies text to the system clipboard (macOS pbcopy). Best-effort.
+fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/usr/bin/pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        child.wait().map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "clipboard unsupported"))
+    }
+}
+
+// ConnectResult is the outcome of polling a connect through to a terminal state.
+enum ConnectResult {
+    Connected,
+    Failed(String),
+    TimedOut,
+}
+
+// poll_connected polls /connections until the provider reports connected or a terminal
+// failure (an error with no connect still in flight), or a ~3-minute deadline elapses
+// (matching the backend's connect timeout).
+async fn poll_connected(provider: &str) -> ConnectResult {
     for _ in 0..120 {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         if let Ok(list) = api::connections().await {
-            if list.iter().any(|c| c.provider == provider && c.connected) {
-                return true;
+            if let Some(c) = list.iter().find(|c| c.provider == provider) {
+                if c.connected {
+                    return ConnectResult::Connected;
+                }
+                if !c.connecting && !c.error.is_empty() {
+                    return ConnectResult::Failed(c.error.clone());
+                }
             }
         }
     }
-    false
+    ConnectResult::TimedOut
 }
 
 #[component]
 fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Element {
     let mut connecting = use_signal(|| false);
     let mut error = use_signal(String::new);
+    let mut auth_url = use_signal(String::new); // shown while connecting so the user can pick the browser
+    let mut show_link = use_signal(|| false); // the URL is collapsed by default
+    let mut copied = use_signal(|| false);
     let provider = conn.provider.clone();
 
     rsx! {
@@ -138,6 +179,31 @@ fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Elemen
                 if !error().is_empty() {
                     div { class: "card-sub", style: "color: var(--danger)", "{error}" }
                 }
+                // While connecting, offer the consent URL (collapsed) so it can be opened
+                // manually if the auto-opened tab didn't appear or went to the wrong browser.
+                if connecting() && !auth_url().is_empty() {
+                    div { class: "authlink",
+                        button {
+                            class: "authlink-toggle",
+                            onclick: move |_| show_link.set(!show_link()),
+                            if show_link() { "▾ hide link" } else { "▸ a browser tab didn't open?" }
+                        }
+                        if show_link() {
+                            div { class: "authlink-hint", "Paste this into your browser to finish connecting if a tab didn't open automatically:" }
+                            div { class: "authlink-row",
+                                div { class: "authlink-url mono", "{auth_url}" }
+                                button {
+                                    class: "btn-ghost authlink-copy",
+                                    onclick: move |_| {
+                                        let _ = copy_to_clipboard(&auth_url());
+                                        copied.set(true);
+                                    },
+                                    if copied() { "Copied ✓" } else { "Copy" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             div { class: "card-right",
                 if conn.connected {
@@ -151,23 +217,30 @@ fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Elemen
                             let p = provider.clone();
                             connecting.set(true);
                             error.set(String::new());
+                            auth_url.set(String::new());
+                            show_link.set(false);
+                            copied.set(false);
                             spawn(async move {
                                 match api::connect(p.clone()).await {
                                     Ok(url) => {
-                                        // Open consent in the user's real browser (Google
-                                        // rejects embedded webviews), then poll for the result.
-                                        if let Err(e) = open_url(&url) {
-                                            error.set(format!("couldn't open your browser ({e}); visit: {url}"));
-                                        }
-                                        if poll_connected(&p).await {
-                                            on_changed.call(());
-                                        } else if error().is_empty() {
-                                            error.set("timed out waiting for authorization".into());
+                                        auth_url.set(url.clone()); // surface it for manual open
+                                        // Attempt auto-open; if it lands in the wrong browser the
+                                        // link above lets the user open it where they're signed in.
+                                        let _ = open_url(&url);
+                                        match poll_connected(&p).await {
+                                            ConnectResult::Connected => on_changed.call(()),
+                                            ConnectResult::Failed(e) => error.set(e),
+                                            ConnectResult::TimedOut => {
+                                                if error().is_empty() {
+                                                    error.set("timed out waiting for authorization".into());
+                                                }
+                                            }
                                         }
                                     }
                                     Err(e) => error.set(e),
                                 }
                                 connecting.set(false);
+                                auth_url.set(String::new());
                             });
                         },
                         "Connect"
@@ -420,7 +493,6 @@ fn NewProjectForm(on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> 
 
 #[component]
 fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
-    let key = use_signal(String::new);
     let dest = use_signal(String::new);
     let mut typ = use_signal(|| "local".to_string()); // always-available default; others gated by connection
     let folder = use_signal(String::new); // readai
@@ -440,8 +512,8 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
     let has_readai = connected.iter().any(|p| p == "readai");
 
     let create = move |_| {
-        if key().trim().is_empty() || dest().trim().is_empty() {
-            error.set("key and vault folder are required".into());
+        if dest().trim().is_empty() {
+            error.set("vault folder is required".into());
             return;
         }
         // collect the connector-specific config from the fields shown for this type.
@@ -460,10 +532,10 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
             "local" => put("glob", glob()),
             _ => {}
         }
-        let (i, k, d, t) = (id.clone(), key(), dest(), typ());
+        let (i, d, t) = (id.clone(), dest(), typ());
         let mut error = error;
         spawn(async move {
-            match api::add_source(i, k, d, t, config).await {
+            match api::add_source(i, d, t, config).await {
                 Ok(()) => on_created.call(()),
                 Err(e) => error.set(e),
             }
@@ -473,7 +545,6 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
     rsx! {
         div { class: "form",
             div { class: "form-title", "New source" }
-            Field { label: "key", placeholder: "a name for this source", value: key }
             Field { label: "vault folder", placeholder: "enter folder name", value: dest }
             div { class: "form-row",
                 label { class: "form-label", "type" }

@@ -55,6 +55,25 @@ func TestParseConfigDecodesSince(t *testing.T) {
 	}
 }
 
+// The UI sends `since` as a quoted date string (a YAML !!str, not a timestamp) — it must
+// still parse. This is the case that used to fail with a time-parse error.
+func TestParseConfigDecodesSinceString(t *testing.T) {
+	got, err := Connector{}.ParseConfig(block(t, "folder: Banks\nsince: \"2026-08-01\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC); !got.(config).Since.Equal(want) {
+		t.Fatalf("since = %v, want %v", got.(config).Since, want)
+	}
+}
+
+// A malformed `since` is a clear error, not a silent zero.
+func TestParseConfigRejectsBadSince(t *testing.T) {
+	if _, err := (Connector{}).ParseConfig(block(t, "since: last-tuesday\n")); err == nil {
+		t.Fatal("want error for an unparseable since, got nil")
+	}
+}
+
 // An absent block is valid and means "no folder scope" (pull the whole account).
 func TestParseConfigAbsentBlockMeansAll(t *testing.T) {
 	got, err := Connector{}.ParseConfig(yaml.Node{})

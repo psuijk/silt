@@ -30,8 +30,16 @@ const sourceType = "readai"
 // empty → every meeting in the account. The account itself is fixed by the injected
 // credential, so it is not part of config (§10 — secrets are not in project.yml).
 type config struct {
-	Folder string    `yaml:"folder"`
-	Since  time.Time `yaml:"since"` // optional first-run floor: don't fetch meetings before this
+	Folder string    // scope to one Read.ai folder (empty = whole account)
+	Since  time.Time // optional backfill floor: don't fetch meetings before this
+}
+
+// rawConfig is the on-YAML shape. Since is decoded as a STRING, not time.Time, because
+// YAML's native timestamp decode rejects a date-only "2006-01-02" (and the UI sends
+// exactly that); we parse it ourselves in ParseConfig.
+type rawConfig struct {
+	Folder string `yaml:"folder"`
+	Since  string `yaml:"since"`
 }
 
 // Connector implements api.Connector for Read.ai. Both dependencies are injected so
@@ -61,22 +69,40 @@ func (Connector) Type() string { return sourceType }
 // so a typo like `foldr:` can't quietly collapse to "pull the whole account". An
 // absent block is valid and means exactly that (no folder scope).
 func (Connector) ParseConfig(raw yaml.Node) (any, error) {
-	if raw.Kind == 0 { // no `config:` block → empty config (pull all)
-		return config{}, nil
+	var rc rawConfig
+	if raw.Kind != 0 {
+		// yaml.Node.Decode has no strict-fields option, so round-trip through a Decoder
+		// that does: re-marshal the block, then decode with KnownFields on.
+		b, err := yaml.Marshal(&raw)
+		if err != nil {
+			return nil, fmt.Errorf("readai config: %w", err)
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(true)
+		if err := dec.Decode(&rc); err != nil {
+			return nil, fmt.Errorf("readai config: %w", err)
+		}
 	}
-	// yaml.Node.Decode has no strict-fields option, so round-trip through a Decoder
-	// that does: re-marshal the block, then decode with KnownFields on.
-	b, err := yaml.Marshal(&raw)
+	since, err := parseSince(rc.Since)
 	if err != nil {
 		return nil, fmt.Errorf("readai config: %w", err)
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	var cfg config
-	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("readai config: %w", err)
+	return config{Folder: rc.Folder, Since: since}, nil
+}
+
+// parseSince accepts a date-only "2006-01-02" (what the UI sends) or a full RFC 3339
+// timestamp; empty means no floor.
+func parseSince(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
 	}
-	return cfg, nil
+	for _, layout := range []string{"2006-01-02", time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("`since` must be YYYY-MM-DD or RFC3339, got %q", s)
 }
 
 // baseURL is the Read.ai REST API root. It is a const (not injected): tests fake the

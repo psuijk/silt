@@ -5,9 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -142,17 +145,19 @@ func (s *Server) handleUpdateAll(w http.ResponseWriter, _ *http.Request) {
 
 // connectionJSON is the UI read-model for one integration's auth state.
 type connectionJSON struct {
-	Provider  string `json:"provider"`
-	Connected bool   `json:"connected"`
+	Provider   string `json:"provider"`
+	Connected  bool   `json:"connected"`
+	Connecting bool   `json:"connecting"`
+	Error      string `json:"error,omitempty"`
 }
 
 // handleListConnections returns each integration's auth state (GET /connections) — what
-// the connections UI renders as connected/Connect.
+// the connections UI renders as connected / connecting / Connect, plus the last error.
 func (s *Server) handleListConnections(w http.ResponseWriter, _ *http.Request) {
 	cons := s.conns.List()
 	out := make([]connectionJSON, 0, len(cons))
 	for _, c := range cons {
-		out = append(out, connectionJSON{Provider: c.Provider, Connected: c.Connected})
+		out = append(out, connectionJSON{Provider: c.Provider, Connected: c.Connected, Connecting: c.Connecting, Error: c.Error})
 	}
 	writeJSON(w, out)
 }
@@ -334,8 +339,8 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		Type   string            `json:"type"`
 		Config map[string]string `json:"config"` // the connector's own config: block
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Key == "" || req.Dest == "" {
-		http.Error(w, `add source: body must be {"key":"…","dest":"…","type":"…","config":{…}}`, http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Dest == "" {
+		http.Error(w, `add source: body must be {"dest":"…","type":"…","config":{…}}`, http.StatusBadRequest)
 		return
 	}
 	if req.Type == "" {
@@ -347,12 +352,18 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Source keys own their artifacts (source_key), so they must be unique within a
-	// project — reject a duplicate instead of silently piling on a second source.
-	for _, sc := range cfg.Sources() {
-		if sc.Key == req.Key {
-			http.Error(w, "add source: key "+req.Key+" already exists in this project", http.StatusConflict)
-			return
+	// The key is the source's internal identity (owns its artifacts via source_key) — it
+	// must be unique in the project but isn't something the user should have to invent, so
+	// the UI omits it and we derive a unique one. An explicitly-provided key must not
+	// collide.
+	if req.Key == "" {
+		req.Key = uniqueSourceKey(cfg, req.Type, req.Dest, req.Config)
+	} else {
+		for _, sc := range cfg.Sources() {
+			if sc.Key == req.Key {
+				http.Error(w, "add source: key "+req.Key+" already exists in this project", http.StatusConflict)
+				return
+			}
 		}
 	}
 
@@ -405,6 +416,35 @@ func addSourceToFolder(root *api.FolderConfig, dest string, src api.SourceConfig
 	root.Folders = append(root.Folders, api.FolderConfig{
 		Name: dest, Sources: []api.SourceConfig{src},
 	})
+}
+
+var keySlugRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+// uniqueSourceKey derives a readable, project-unique source key so the user doesn't have
+// to invent one. The base is the most meaningful label available (a readai folder scope,
+// else the vault folder, else the type), slugged; collisions get a numeric suffix.
+func uniqueSourceKey(cfg api.ProjectConfig, typ, dest string, config map[string]string) string {
+	base := typ
+	if f := config["folder"]; f != "" { // readai folder scope is the best label
+		base = f
+	} else if dest != "" {
+		base = dest
+	}
+	base = keySlugRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(base)), "-")
+	base = strings.Trim(base, "-")
+	if base == "" {
+		base = typ
+	}
+
+	taken := map[string]bool{}
+	for _, sc := range cfg.Sources() {
+		taken[sc.Key] = true
+	}
+	key := base
+	for i := 2; taken[key]; i++ {
+		key = fmt.Sprintf("%s-%d", base, i)
+	}
+	return key
 }
 
 // handlePayload composes and returns a project's manifest on demand (GET

@@ -41,6 +41,11 @@ type AuthCodeConfig struct {
 	// AuthParams are extra authorize-URL params. Google needs access_type=offline and
 	// prompt=consent to return a refresh token at all; Read.ai needs none.
 	AuthParams map[string]string
+	// Register, if set, obtains client credentials dynamically during Begin — RFC 7591
+	// dynamic client registration (e.g. Read.ai), instead of a pre-registered
+	// ClientID/ClientSecret. It receives the exact loopback redirect URI (servers like
+	// Ory pin redirect_uris) and returns the client id/secret to use for this flow.
+	Register func(ctx context.Context, redirectURI string) (clientID, clientSecret string, err error)
 }
 
 // authResult is the callback outcome carried from the loopback handler to Wait.
@@ -56,6 +61,10 @@ type authResult struct {
 // in embedded webviews). The caller opens AuthURL, then calls Wait.
 type PendingAuth struct {
 	AuthURL string // the consent URL to open in a browser
+	// The client credentials this flow resolved to — the static ones, or those minted by
+	// a dynamic Register. The caller persists them so a restart can refresh.
+	ClientID     string
+	ClientSecret string
 
 	cfg      AuthCodeConfig
 	redirect string
@@ -72,7 +81,7 @@ type PendingAuth struct {
 // PKCE (code_challenge/verifier) secures the flow even though a desktop client's secret
 // isn't confidential: an intercepted code is useless without the verifier, which never
 // leaves this process.
-func (cfg AuthCodeConfig) Begin() (*PendingAuth, error) {
+func (cfg AuthCodeConfig) Begin(ctx context.Context) (*PendingAuth, error) {
 	if cfg.Client == nil {
 		cfg.Client = http.DefaultClient
 	}
@@ -81,6 +90,16 @@ func (cfg AuthCodeConfig) Begin() (*PendingAuth, error) {
 		return nil, fmt.Errorf("oauth: loopback listen: %w", err)
 	}
 	redirect := fmt.Sprintf("http://127.0.0.1:%d/callback", ln.Addr().(*net.TCPAddr).Port)
+
+	// Dynamic client registration (if any) runs now — it needs the exact redirect URI.
+	if cfg.Register != nil {
+		id, secret, err := cfg.Register(ctx, redirect)
+		if err != nil {
+			ln.Close()
+			return nil, fmt.Errorf("oauth: dynamic client registration: %w", err)
+		}
+		cfg.ClientID, cfg.ClientSecret = id, secret
+	}
 
 	verifier, err := randB64(32)
 	if err != nil {
@@ -108,12 +127,14 @@ func (cfg AuthCodeConfig) Begin() (*PendingAuth, error) {
 	}
 
 	pa := &PendingAuth{
-		AuthURL:  cfg.AuthURL + "?" + q.Encode(),
-		cfg:      cfg,
-		redirect: redirect,
-		verifier: verifier,
-		state:    state,
-		done:     make(chan authResult, 1),
+		AuthURL:      cfg.AuthURL + "?" + q.Encode(),
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		cfg:          cfg,
+		redirect:     redirect,
+		verifier:     verifier,
+		state:        state,
+		done:         make(chan authResult, 1),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", pa.handleCallback)
@@ -130,7 +151,11 @@ func (pa *PendingAuth) handleCallback(w http.ResponseWriter, r *http.Request) {
 	case qp.Get("state") != pa.state: // CSRF guard
 		res.err = fmt.Errorf("oauth: callback state mismatch")
 	case qp.Get("error") != "":
-		res.err = fmt.Errorf("oauth: authorization denied: %s", qp.Get("error"))
+		msg := qp.Get("error")
+		if d := qp.Get("error_description"); d != "" {
+			msg += ": " + d
+		}
+		res.err = fmt.Errorf("oauth: authorization denied: %s", msg)
 	case qp.Get("code") == "":
 		res.err = fmt.Errorf("oauth: callback missing code")
 	default:
@@ -138,7 +163,8 @@ func (pa *PendingAuth) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, "silt: authorization failed — you can close this tab.")
+		// Show the actual reason in the tab so a failure is diagnosable at a glance.
+		fmt.Fprintf(w, "silt: authorization failed\n\n%s\n\nYou can close this tab.", res.err)
 	} else {
 		io.WriteString(w, "silt: connected — you can close this tab and return to the app.")
 	}
@@ -173,7 +199,7 @@ func (pa *PendingAuth) Close() {
 // Authorize is begin + open + wait in one call — used where the SAME process opens the
 // browser (e.g. tests). Production splits these so the client opens the browser.
 func (cfg AuthCodeConfig) Authorize(ctx context.Context, open func(url string) error) (Tokens, error) {
-	pa, err := cfg.Begin()
+	pa, err := cfg.Begin(ctx)
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -246,6 +272,57 @@ func OpenBrowser(u string) error {
 		cmd = "xdg-open"
 	}
 	return exec.Command(cmd, append(args, u)...).Start()
+}
+
+// DynamicRegister builds a Register hook that performs RFC 7591 dynamic client
+// registration at registerURL — requesting client_secret_basic plus the authorization-
+// code + refresh-token grants for the given scopes — and returns the issued client
+// credentials. It registers the exact loopback redirect URI it is handed (Ory and
+// friends pin redirect_uris, so registration must happen after the port is bound).
+func DynamicRegister(client *http.Client, registerURL, clientName string, scopes []string) func(context.Context, string) (string, string, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return func(ctx context.Context, redirectURI string) (string, string, error) {
+		body, err := json.Marshal(map[string]any{
+			"client_name":                clientName,
+			"redirect_uris":              []string{redirectURI},
+			"grant_types":                []string{"authorization_code", "refresh_token"},
+			"response_types":             []string{"code"},
+			"token_endpoint_auth_method": "client_secret_basic",
+			"scope":                      strings.Join(scopes, " "),
+		})
+		if err != nil {
+			return "", "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, registerURL, bytes.NewReader(body))
+		if err != nil {
+			return "", "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return "", "", fmt.Errorf("register %s: %s: %s", registerURL, resp.Status, bytes.TrimSpace(snippet))
+		}
+		var out struct {
+			ClientID     string `json:"client_id"`
+			ClientSecret string `json:"client_secret"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return "", "", fmt.Errorf("register decode: %w", err)
+		}
+		if out.ClientID == "" {
+			return "", "", fmt.Errorf("register: response had no client_id")
+		}
+		return out.ClientID, out.ClientSecret, nil
+	}
 }
 
 // randB64 returns n cryptographically-random bytes as unpadded base64url — used for the
