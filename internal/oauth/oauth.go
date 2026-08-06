@@ -159,17 +159,27 @@ func (s *RefreshSource) refreshLocked(ctx context.Context) error {
 	return nil
 }
 
-// persist writes the current refresh token to TokenPath (atomic temp+rename, 0600 —
-// it is a secret). No-op when TokenPath is empty (in-memory mode).
+// persist writes the current refresh token to TokenPath. No-op when TokenPath is empty
+// (in-memory mode).
 func (s *RefreshSource) persist() error {
 	if s.cfg.TokenPath == "" {
 		return nil
 	}
-	data, err := json.Marshal(persistedToken{RefreshToken: s.refresh})
+	return writeRefreshFile(s.cfg.TokenPath, s.refresh)
+}
+
+// WriteRefresh durably stores a refresh token at path (atomic temp+rename, 0600 — it is
+// a secret). The connect flow calls it to persist a freshly-minted token before handing
+// it to a RefreshSource, so the connection survives a restart even before any rotation.
+func WriteRefresh(path, token string) error { return writeRefreshFile(path, token) }
+
+// writeRefreshFile is the shared atomic-write behind persist + WriteRefresh.
+func writeRefreshFile(path, token string) error {
+	data, err := json.Marshal(persistedToken{RefreshToken: token})
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.cfg.TokenPath), ".oauth-token-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".oauth-token-*")
 	if err != nil {
 		return err
 	}
@@ -186,7 +196,14 @@ func (s *RefreshSource) persist() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, s.cfg.TokenPath)
+	return os.Rename(tmpName, path)
+}
+
+// HasRefresh reports whether a persisted refresh token exists at path — used to show a
+// provider as already "connected" at boot without exercising the token endpoint.
+func HasRefresh(path string) bool {
+	tok, err := loadRefresh(path)
+	return err == nil && tok != ""
 }
 
 // loadRefresh reads a persisted refresh token; a missing file is not an error (first
