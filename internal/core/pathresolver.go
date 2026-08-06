@@ -33,8 +33,8 @@ const DefaultLayout = "{source_id}.{ext}"
 type PathResolver struct{}
 
 var (
-	tokenRe = regexp.MustCompile(`\{([^{}]+)\}`)
-	slugRe  = regexp.MustCompile(`[^a-z0-9]+`)
+	tokenRe  = regexp.MustCompile(`\{([^{}]+)\}`)
+	unsafeRe = regexp.MustCompile(`[^A-Za-z0-9_-]+`) // a run of filename-unsafe chars
 )
 
 // Resolve expands layout for one artifact under rawRoot/dest and returns the
@@ -77,13 +77,13 @@ func expandToken(name string, in ResolveInput) (string, error) {
 	case name == "ext":
 		return strings.TrimPrefix(in.Ext, "."), nil
 	case name == "title":
-		return slugify(in.Title), nil
+		return fileSlug(in.Title), nil
 	case name == "date":
 		return formatDate(in, "2006-01-02"), nil
 	case strings.HasPrefix(name, "date:"):
 		return formatDate(in, name[len("date:"):]), nil
 	case strings.HasPrefix(name, "meta."):
-		return slugify(in.Metadata[name[len("meta."):]]), nil
+		return fileSlug(in.Metadata[name[len("meta."):]]), nil
 	default:
 		return "", fmt.Errorf("core: unknown layout token {%s}", name)
 	}
@@ -99,9 +99,12 @@ func formatDate(in ResolveInput, layout string) string {
 	return t.Format(layout)
 }
 
-func slugify(s string) string {
-	s = slugRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(s)), "-")
-	return strings.Trim(s, "-")
+// fileSlug makes a human name safe as one filename/path segment: each run of
+// filename-unsafe characters (spaces, punctuation) becomes a single underscore, CASE
+// PRESERVED. "ACME Weekly Sync!" → "ACME_Weekly_Sync"; "Q3 Report (final)" →
+// "Q3_Report_final". Used for {title} and {meta.*}.
+func fileSlug(s string) string {
+	return strings.Trim(unsafeRe.ReplaceAllString(strings.TrimSpace(s), "_"), "_-")
 }
 
 // sanitizeSegment rejects absolute paths and any ".." element; slashes are allowed

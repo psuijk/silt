@@ -1,6 +1,6 @@
 //! View components: the projects list, a project's document tree, the update control
 //! (last-updated + Update button + live status), and the new-source form.
-use crate::api::{self, Project};
+use crate::api::{self, Project, SourceOutcome};
 use crate::state::{Refresh, Updating};
 use crate::tree::{build_tree, doc_count, FileRow, Folder};
 use dioxus::prelude::*;
@@ -42,6 +42,138 @@ pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
                     }
                 }
             },
+        }
+    }
+}
+
+// IntegrationsView is the global integrations screen: connect an account (OAuth) so its
+// source type becomes usable. Connecting opens the system browser for consent (the
+// backend drives it) and this row stays in a "connecting" state until it returns.
+#[component]
+pub fn IntegrationsView() -> Element {
+    let mut tick = use_signal(|| 0u32);
+    let conns = use_resource(move || {
+        let _ = tick();
+        async move { api::connections().await }
+    });
+
+    rsx! {
+        h2 { class: "view-title", "Integrations" }
+        div { class: "section-label", "connect an account to enable its source type" }
+        match &*conns.read_unchecked() {
+            None => rsx! { p { class: "muted", "Loading…" } },
+            Some(Err(e)) => rsx! { StatusMsg { kind: "error", text: "{e}" } },
+            Some(Ok(list)) if list.is_empty() => rsx! {
+                StatusMsg { kind: "empty", text: "No integrations available." }
+            },
+            Some(Ok(list)) => rsx! {
+                section { class: "list",
+                    for c in list.iter() {
+                        IntegrationRow { key: "{c.provider}", conn: c.clone(), on_changed: move |_| tick.set(tick() + 1) }
+                    }
+                }
+            },
+        }
+    }
+}
+
+// provider_label maps a provider key to a human name for the UI.
+fn provider_label(p: &str) -> &str {
+    match p {
+        "gdoc" => "Google Docs",
+        "readai" => "Read.ai",
+        other => other,
+    }
+}
+
+// open_url opens a URL in the user's default browser. It runs from the GUI app (not the
+// engine), so consent lands in the real browser session.
+fn open_url(u: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(u).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", u])
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(u).spawn().map(|_| ())
+    }
+}
+
+// poll_connected polls /connections until the given provider reports connected, or a
+// ~3-minute deadline elapses (matching the backend's connect timeout).
+async fn poll_connected(provider: &str) -> bool {
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if let Ok(list) = api::connections().await {
+            if list.iter().any(|c| c.provider == provider && c.connected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[component]
+fn IntegrationRow(conn: api::Connection, on_changed: EventHandler<()>) -> Element {
+    let mut connecting = use_signal(|| false);
+    let mut error = use_signal(String::new);
+    let provider = conn.provider.clone();
+
+    rsx! {
+        div { class: "card",
+            div { class: "card-main",
+                div { class: "card-titleline",
+                    span { class: "card-title", "{provider_label(&conn.provider)}" }
+                    if conn.connected {
+                        span { class: "status-inline", "connected" }
+                    }
+                }
+                if !error().is_empty() {
+                    div { class: "card-sub", style: "color: var(--danger)", "{error}" }
+                }
+            }
+            div { class: "card-right",
+                if conn.connected {
+                    span { class: "pill-ok", "✓ connected" }
+                } else if connecting() {
+                    span { class: "pill-updating", span { class: "spinner" } "connecting" }
+                } else {
+                    button {
+                        class: "btn-update",
+                        onclick: move |_| {
+                            let p = provider.clone();
+                            connecting.set(true);
+                            error.set(String::new());
+                            spawn(async move {
+                                match api::connect(p.clone()).await {
+                                    Ok(url) => {
+                                        // Open consent in the user's real browser (Google
+                                        // rejects embedded webviews), then poll for the result.
+                                        if let Err(e) = open_url(&url) {
+                                            error.set(format!("couldn't open your browser ({e}); visit: {url}"));
+                                        }
+                                        if poll_connected(&p).await {
+                                            on_changed.call(());
+                                        } else if error().is_empty() {
+                                            error.set("timed out waiting for authorization".into());
+                                        }
+                                    }
+                                    Err(e) => error.set(e),
+                                }
+                                connecting.set(false);
+                            });
+                        },
+                        "Connect"
+                    }
+                }
+            }
         }
     }
 }
@@ -119,6 +251,8 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
             }
         }
 
+        RunLog { id: id.clone() }
+
         match &*artifacts.read_unchecked() {
             None => rsx! { p { class: "muted", "Loading…" } },
             Some(Err(e)) => rsx! { StatusMsg { kind: "error", text: "{e}" } },
@@ -134,6 +268,53 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
                             FileRow { key: "{f.name}", file: f.clone() }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+// RunLog shows the most recent run's per-source outcome for a project (counts + any
+// errors), so a run that pulled nothing tells you why instead of just showing an empty
+// tree. It reads from run history (via the API) and re-fetches on the refresh tick, so
+// it reflects the just-finished run and survives an app restart.
+#[component]
+fn RunLog(id: String) -> Element {
+    let refresh = use_context::<Refresh>();
+    let rid = id.clone();
+    let last = use_resource(move || {
+        let _ = refresh();
+        let rid = rid.clone();
+        async move { api::last_run(rid).await }
+    });
+    match &*last.read_unchecked() {
+        Some(Ok(rows)) if !rows.is_empty() => rsx! {
+            div { class: "section-label", "last run" }
+            div { class: "runlog",
+                for o in rows.iter() {
+                    RunOutcomeRow { key: "{o.source}", outcome: o.clone() }
+                }
+            }
+        },
+        _ => rsx! {},
+    }
+}
+
+#[component]
+fn RunOutcomeRow(outcome: SourceOutcome) -> Element {
+    let ok = outcome.errors.is_empty() && outcome.failed == 0;
+    rsx! {
+        div { class: "runrow",
+            span { class: if ok { "run-dot ok" } else { "run-dot err" } }
+            div { class: "file-main",
+                div { class: "file-title",
+                    "{outcome.source} — wrote {outcome.written}, pulled {outcome.pulled}"
+                    if outcome.failed > 0 {
+                        ", {outcome.failed} failed"
+                    }
+                }
+                for e in outcome.errors.iter() {
+                    div { class: "run-err", "{e}" }
                 }
             }
         }
@@ -241,12 +422,22 @@ fn NewProjectForm(on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> 
 fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
     let key = use_signal(String::new);
     let dest = use_signal(String::new);
-    let mut typ = use_signal(|| "readai".to_string());
+    let mut typ = use_signal(|| "local".to_string()); // always-available default; others gated by connection
     let folder = use_signal(String::new); // readai
     let since = use_signal(String::new); // readai
     let doc_id = use_signal(String::new); // gdoc
     let glob = use_signal(String::new); // local
     let mut error = use_signal(String::new);
+
+    // Only offer source types whose integration is connected (plus local, which needs
+    // none). connected = the provider keys the manager reports as connected.
+    let conns = use_resource(|| async move { api::connections().await });
+    let connected: Vec<String> = match &*conns.read_unchecked() {
+        Some(Ok(list)) => list.iter().filter(|c| c.connected).map(|c| c.provider.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let has_gdoc = connected.iter().any(|p| p == "gdoc");
+    let has_readai = connected.iter().any(|p| p == "readai");
 
     let create = move |_| {
         if key().trim().is_empty() || dest().trim().is_empty() {
@@ -283,13 +474,17 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
         div { class: "form",
             div { class: "form-title", "New source" }
             Field { label: "key", placeholder: "a name for this source", value: key }
-            Field { label: "vault folder", placeholder: "transcripts", value: dest }
+            Field { label: "vault folder", placeholder: "enter folder name", value: dest }
             div { class: "form-row",
                 label { class: "form-label", "type" }
                 select { class: "input", value: "{typ}", onchange: move |e| typ.set(e.value()),
-                    option { value: "readai", "readai — Read.ai transcripts" }
-                    option { value: "gdoc", "gdoc — Google Doc" }
                     option { value: "local", "local — files on disk" }
+                    if has_gdoc {
+                        option { value: "gdoc", "gdoc — Google Doc" }
+                    }
+                    if has_readai {
+                        option { value: "readai", "readai — Read.ai transcripts" }
+                    }
                 }
             }
             match typ().as_str() {

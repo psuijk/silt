@@ -1,5 +1,6 @@
 //! Shared run state + the SSE consumer. `Updating` is the set of projects with a run
-//! in flight; `Refresh` is a tick bumped when a run finishes so data resources re-fetch.
+//! in flight; `Refresh` is a tick bumped when a run finishes so data resources re-fetch
+//! (including the last-run outcomes, which are read back from run history via the API).
 //! Both are provided by `App` via context and driven here off `GET /events`.
 use crate::api::SILT_API;
 use dioxus::prelude::*;
@@ -31,7 +32,10 @@ pub fn use_events(updating: Updating, refresh: Refresh) {
     });
 }
 
-// apply_frame parses one SSE frame ("event: …\ndata: {…}") and updates run state.
+// apply_frame parses one SSE frame ("event: …\ndata: {…}") and updates run state. It
+// tracks run lifecycle (a project is "updating" from any source's start until the run
+// finishes); the per-source outcomes themselves are read from history on the refresh
+// tick, so this only needs the project id.
 fn apply_frame(frame: &str, mut updating: Updating, mut refresh: Refresh) {
     let (mut event, mut data) = ("", "");
     for line in frame.lines() {

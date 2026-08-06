@@ -113,6 +113,14 @@ fn wait_ready(timeout: Duration) {
     eprintln!("silt-desktop: engine not ready after {timeout:?} — the UI may show a connection error");
 }
 
+// Route is the app's top-level view. State-based nav (a URL router can come later).
+#[derive(Clone, PartialEq)]
+enum Route {
+    Projects,
+    Integrations,
+    Project(String),
+}
+
 #[component]
 fn App() -> Element {
     // Run state, shared via context and driven by the SSE consumer.
@@ -120,22 +128,25 @@ fn App() -> Element {
     let refresh = use_context_provider(|| Signal::new(0u32));
     state::use_events(updating, refresh);
 
-    // Which project is open (None = the list). State-based nav; a router can come later.
-    let mut selected = use_signal(|| Option::<String>::None);
+    let mut route = use_signal(|| Route::Projects);
 
     rsx! {
         style { dangerous_inner_html: styles::CSS }
         div { class: "app",
             header { class: "brand",
-                div { class: "wordmark", "silt" }
-                div { class: "tagline", "knowledge engine" }
+                div { class: "brand-left", onclick: move |_| route.set(Route::Projects),
+                    div { class: "wordmark", "silt" }
+                    div { class: "tagline", "knowledge engine" }
+                }
+                button { class: "nav-link", onclick: move |_| route.set(Route::Integrations), "Integrations" }
             }
-            match selected() {
-                Some(id) => rsx! {
-                    ui::ProjectView { id, on_back: move |_| selected.set(None) }
+            match route() {
+                Route::Projects => rsx! {
+                    ui::ProjectsList { on_select: move |id| route.set(Route::Project(id)) }
                 },
-                None => rsx! {
-                    ui::ProjectsList { on_select: move |id| selected.set(Some(id)) }
+                Route::Integrations => rsx! { ui::IntegrationsView {} },
+                Route::Project(id) => rsx! {
+                    ui::ProjectView { id, on_back: move |_| route.set(Route::Projects) }
                 },
             }
         }

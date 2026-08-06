@@ -152,7 +152,7 @@ func newEngineWithLimiter(store api.Store, blobs api.Blobs, conns []api.Connecto
 		tr.Register(t.Name(), t)
 	}
 	// run-loop tests don't compose manifests, so an empty writer registry is fine.
-	return NewEngine(store, blobs, cr, tr, api.NewRegistry[api.ManifestWriter](), lim)
+	return NewEngine(store, blobs, cr, tr, api.NewRegistry[api.ManifestWriter](), lim, nil)
 }
 
 // oneSourceCfg is a project with a single source landing in raw/refs/{source_id}.{ext}.
@@ -463,7 +463,7 @@ func (w *captureWriter) Render(refs []api.ArtifactRef, cfg api.OutputConfig) (st
 
 func payloadEngine(store api.Store, mr *api.Registry[api.ManifestWriter]) *Engine {
 	return NewEngine(store, &fakeBlobs{files: map[string][]byte{}},
-		api.NewRegistry[api.Connector](), api.NewRegistry[api.Transformer](), mr, NewLimiter(nil, 1))
+		api.NewRegistry[api.Connector](), api.NewRegistry[api.Transformer](), mr, NewLimiter(nil, 1), nil)
 }
 
 // Payload resolves the configured writer, converts index paths to vault-relative,

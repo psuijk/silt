@@ -48,7 +48,7 @@ func recvFrame(t *testing.T, frames <-chan sseFrame) sseFrame {
 // A subscriber on /events receives started/finished as named SSE events, each
 // with its own payload shape (finished carries the report; started does not).
 func TestEventsStreamsNamedEvents(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
@@ -91,7 +91,7 @@ func TestEventsStreamsNamedEvents(t *testing.T) {
 
 // ?project= narrows the stream: events for other projects are dropped above the hub.
 func TestEventsFilterByProject(t *testing.T) {
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{})
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
