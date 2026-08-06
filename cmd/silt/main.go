@@ -82,15 +82,6 @@ func main() {
 	transformers.Register(docx.Transformer{}.Name(), docx.Transformer{})
 	defaultTransforms := map[string]string{docx.DocxMIME: docx.Transformer{}.Name()}
 
-	// readai — the Read.ai connector (M1). Credentials come from env, not project.yml
-	// (§10, secrets); the token source is chosen in buildReadaiTokenSource.
-	readaiTokens, err := buildReadaiTokenSource(*dbPath)
-	if err != nil {
-		log.Fatalf("silt: readai token source: %v", err)
-	}
-	readaiConn := readai.New(&http.Client{Timeout: 30 * time.Second}, readaiTokens)
-	connectors.Register(readaiConn.Type(), readaiConn)
-
 	// local — files on disk (content-hash detection, copy into raw/; ADR 0020). No
 	// injected deps: it reads the filesystem directly.
 	localConn := local.Connector{}
@@ -100,6 +91,16 @@ func main() {
 	// owns the swappable token sources connectors read. Client credentials are wired here
 	// (never in project.yml); the refresh token is minted by connecting and persisted.
 	conns := connect.New(ctx, &http.Client{Timeout: 30 * time.Second}, 3*time.Minute)
+
+	// readai — the Read.ai connector (M1). Connected in-app via dynamic client
+	// registration (no console, no env creds); its token source is a SwapSource the
+	// manager populates on connect or at boot from a persisted token.
+	readaiTokens, err := conns.Register(readaiProvider(*dbPath))
+	if err != nil {
+		log.Fatalf("silt: register readai provider: %v", err)
+	}
+	readaiConn := readai.New(&http.Client{Timeout: 30 * time.Second}, readaiTokens)
+	connectors.Register(readaiConn.Type(), readaiConn)
 
 	// gdoc — Google Docs (change-token detection via the Drive `version`; §4.3, M2). Its
 	// token source is a SwapSource the manager populates on connect (or at boot from a
@@ -171,34 +172,30 @@ func importConfig(store *sqlite.Store, ymlPath, vault string) error {
 	return nil
 }
 
-// buildReadaiTokenSource picks the readai credential path from env (§10 — secrets
-// never in project.yml). With client creds it returns the auto-refreshing OAuth
-// source, persisting the rotating refresh token next to the DB so restarts survive
-// (the env refresh token is only the first-boot seed). Fallbacks: a static
-// READAI_API_TOKEN (no refresh, ~10 min) for a quick smoke test; else an empty
-// static token so readai still registers and pulls fail with a clear auth error
-// rather than "no connector".
-func buildReadaiTokenSource(dbPath string) (oauth.TokenSource, error) {
-	id, secret := os.Getenv("READAI_CLIENT_ID"), os.Getenv("READAI_CLIENT_SECRET")
-	if id != "" && secret != "" {
-		tokenPath := filepath.Join(filepath.Dir(dbPath), "readai-refresh.json")
-		log.Printf("silt: readai using OAuth (refresh token persisted at %s)", tokenPath)
-		return oauth.New(oauth.Config{
-			Client:       &http.Client{Timeout: 30 * time.Second},
-			TokenURL:     "https://authn.read.ai/oauth2/token",
-			ClientID:     id,
-			ClientSecret: secret,
-			Auth:         oauth.AuthBasic, // Read.ai uses client_secret_basic
-			SeedRefresh:  os.Getenv("READAI_REFRESH_TOKEN"),
-			TokenPath:    tokenPath,
-		})
+// readaiProvider describes the Read.ai OAuth connection for the manager (§10). Read.ai
+// (Ory/Hydra, OAuth 2.1) supports RFC 7591 dynamic client registration, so there is NO
+// console step and no env creds: the app registers itself at connect time (creds are
+// then persisted for refresh). Auth is client_secret_basic; scopes cover reading
+// meetings + offline access for a refresh token.
+func readaiProvider(dbPath string) connect.Provider {
+	const (
+		authURL     = "https://authn.read.ai/oauth2/auth"
+		tokenURL    = "https://authn.read.ai/oauth2/token"
+		registerURL = "https://api.read.ai/oauth/register"
+	)
+	scopes := []string{"offline_access", "meeting:read"}
+	return connect.Provider{
+		Name: "readai",
+		Auth: oauth.AuthCodeConfig{
+			AuthURL:  authURL,
+			TokenURL: tokenURL,
+			Auth:     oauth.AuthBasic, // Read.ai uses client_secret_basic
+			Scopes:   scopes,
+			Register: oauth.DynamicRegister(&http.Client{Timeout: 30 * time.Second}, registerURL, "silt", scopes),
+		},
+		TokenURL:  tokenURL,
+		TokenPath: filepath.Join(filepath.Dir(dbPath), "readai-refresh.json"),
 	}
-	if t := os.Getenv("READAI_API_TOKEN"); t != "" {
-		log.Print("silt: readai using static READAI_API_TOKEN (no refresh; ~10 min)")
-		return oauth.StaticToken(t), nil
-	}
-	log.Print("silt: no Read.ai credentials in env — readai pulls will fail auth")
-	return oauth.StaticToken(""), nil
 }
 
 // loadDotEnv loads KEY=VALUE pairs from a .env file into the process environment, so

@@ -29,11 +29,15 @@ type Provider struct {
 
 // registered pairs a provider with the SwapSource its connector reads. The SwapSource is
 // created at Register time (so wiring can hand it to the connector) and populated either
-// at boot from a persisted token or later by Connect.
+// at boot from a persisted token or later by Connect. mu guards the connect status
+// (connecting + lastErr) so List can report it and a second connect is rejected.
 type registered struct {
-	p          Provider
-	src        *oauth.SwapSource
-	connecting sync.Mutex // held for the duration of one Connect (rejects concurrent connects)
+	p   Provider
+	src *oauth.SwapSource
+
+	mu         sync.Mutex
+	connecting bool
+	lastErr    string
 }
 
 // Manager owns the provider registry and orchestrates connects. It is safe for
@@ -74,7 +78,9 @@ func (m *Manager) Register(p Provider) (*oauth.SwapSource, error) {
 	}
 	reg := &registered{p: p, src: &oauth.SwapSource{}}
 	if oauth.HasRefresh(p.TokenPath) { // reconnect from disk
-		src, err := m.refreshSource(p, "")
+		// Boot: pass the provider's static creds (empty for a dynamic provider like
+		// Read.ai); oauth.New loads the persisted creds + refresh from TokenPath.
+		src, err := m.refreshSource(p, p.Auth.ClientID, p.Auth.ClientSecret, "")
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +96,15 @@ func (m *Manager) List() []api.Connection {
 	defer m.mu.RUnlock()
 	out := make([]api.Connection, 0, len(m.providers))
 	for name, reg := range m.providers {
-		out = append(out, api.Connection{Provider: name, Connected: reg.src.Connected()})
+		reg.mu.Lock()
+		connecting, lastErr := reg.connecting, reg.lastErr
+		reg.mu.Unlock()
+		out = append(out, api.Connection{
+			Provider:   name,
+			Connected:  reg.src.Connected(),
+			Connecting: connecting,
+			Error:      lastErr,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Provider < out[j].Provider })
 	return out
@@ -109,53 +123,79 @@ func (m *Manager) Begin(provider string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("connect: unknown provider %q", provider)
 	}
-	if !reg.connecting.TryLock() {
+	reg.mu.Lock()
+	if reg.connecting {
+		reg.mu.Unlock()
 		return "", fmt.Errorf("connect: %q is already connecting", provider)
+	}
+	reg.connecting = true
+	reg.lastErr = ""
+	reg.mu.Unlock()
+
+	// fail records a terminal connect error (surfaced via List) and clears the in-flight
+	// flag. log too, so it also lands in the engine's terminal output.
+	fail := func(err error) {
+		log.Printf("silt: connect %q: %v", provider, err)
+		reg.mu.Lock()
+		reg.connecting = false
+		reg.lastErr = err.Error()
+		reg.mu.Unlock()
 	}
 
 	auth := reg.p.Auth
 	auth.Client = m.client
-	pa, err := auth.Begin()
+	// Begin binds the loopback listener and (for dynamic-registration providers) registers
+	// the client — a quick network call bounded separately from the consent wait.
+	regCtx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+	pa, err := auth.Begin(regCtx)
+	cancel()
 	if err != nil {
-		reg.connecting.Unlock()
-		return "", fmt.Errorf("connect %q: %w", provider, err)
+		err = fmt.Errorf("connect %q: %w", provider, err)
+		fail(err)
+		return "", err
 	}
 
 	// Await the redirect off the request path: the client opens the URL, consents, and
-	// polls List for the result. The lock is held until this finishes (or times out).
+	// polls List for the result.
 	go func() {
-		defer reg.connecting.Unlock()
 		ctx, cancel := context.WithTimeout(m.ctx, m.timeout)
 		defer cancel()
 		tokens, err := pa.Wait(ctx)
 		if err != nil {
-			log.Printf("silt: connect %q: %v", provider, err)
+			fail(fmt.Errorf("connect %q: %w", provider, err))
 			return
 		}
-		if err := oauth.WriteRefresh(reg.p.TokenPath, tokens.Refresh); err != nil {
-			log.Printf("silt: connect %q: persist token: %v", provider, err)
+		// Persist the refresh token AND the resolved client creds (dynamic-registration
+		// creds must survive restarts to refresh without re-registering).
+		if err := oauth.WriteToken(reg.p.TokenPath, pa.ClientID, pa.ClientSecret, tokens.Refresh); err != nil {
+			fail(fmt.Errorf("connect %q: persist token: %w", provider, err))
 			return
 		}
-		src, err := m.refreshSource(reg.p, tokens.Refresh)
+		src, err := m.refreshSource(reg.p, pa.ClientID, pa.ClientSecret, tokens.Refresh)
 		if err != nil {
-			log.Printf("silt: connect %q: build source: %v", provider, err)
+			fail(fmt.Errorf("connect %q: build source: %w", provider, err))
 			return
 		}
 		reg.src.Set(src)
+		reg.mu.Lock()
+		reg.connecting = false
+		reg.lastErr = ""
+		reg.mu.Unlock()
 		log.Printf("silt: connect %q: connected", provider)
 	}()
 	return pa.AuthURL, nil
 }
 
-// refreshSource builds the ongoing RefreshSource for a provider (post-connect or from a
-// persisted token). seed is the just-minted token, if any; when empty, New loads the
-// persisted one.
-func (m *Manager) refreshSource(p Provider, seed string) (oauth.TokenSource, error) {
+// refreshSource builds the ongoing RefreshSource for a provider. clientID/clientSecret
+// are the resolved creds (static, or dynamically registered) — empty at boot, where
+// oauth.New loads the persisted creds from TokenPath. seed is the just-minted refresh
+// token, if any; when empty, New loads the persisted one.
+func (m *Manager) refreshSource(p Provider, clientID, clientSecret, seed string) (oauth.TokenSource, error) {
 	return oauth.New(oauth.Config{
 		Client:       m.client,
 		TokenURL:     p.TokenURL,
-		ClientID:     p.Auth.ClientID,
-		ClientSecret: p.Auth.ClientSecret,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
 		Auth:         p.Auth.Auth,
 		SeedRefresh:  seed,
 		TokenPath:    p.TokenPath,
