@@ -1,7 +1,9 @@
-// Package gdoc is the Google Docs connector: it exports a Google Doc as markdown into
-// a vault's raw/ tree (§4.1). Detection is change-token style (§4.3): the doc's Drive
-// `version` is stored in the cursor and the doc is re-exported only when it changes —
-// the first connector that actually uses the cursor store.
+// Package gdoc is the Google Drive file connector: it pulls a single Drive file by id
+// into a vault's raw/ tree (§4.1). A native Google Doc is EXPORTED to markdown; an
+// uploaded file (a .docx, PDF, …) is DOWNLOADED as-is (its bytes are the raw form, to be
+// converted by a transform if desired). Other native Workspace types (Sheets, Slides)
+// are out of scope. Detection is change-token style (§4.3): the file's Drive `version`
+// is stored in the cursor and it is re-pulled only when that changes.
 package gdoc
 
 import (
@@ -12,6 +14,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/psuijk/silt/internal/api"
@@ -28,9 +32,10 @@ const sourceType = "gdoc"
 // belongs to a different connector, so Pull rejects it. exportMIME is what we ask Drive
 // to render the doc as; Google Docs supports markdown export.
 const (
-	driveBaseURL = "https://www.googleapis.com/drive/v3"
-	docsMIME     = "application/vnd.google-apps.document"
-	exportMIME   = "text/markdown"
+	driveBaseURL       = "https://www.googleapis.com/drive/v3"
+	docsMIME           = "application/vnd.google-apps.document" // native Google Doc
+	googleNativePrefix = "application/vnd.google-apps."         // any native Workspace type
+	exportMIME         = "text/markdown"
 )
 
 // config is a gdoc source's decoded `config:` block. DocID is the Google Doc's Drive
@@ -83,14 +88,15 @@ func (Connector) ParseConfig(raw yaml.Node) (any, error) {
 	return cfg, nil
 }
 
-// Pull re-exports the doc only when Drive reports a new `version` (§4.3, change-token
+// Pull re-fetches the file only when Drive reports a new `version` (§4.3, change-token
 // detection). It:
-//   - reads the doc's metadata (version + name + modifiedTime + mimeType);
-//   - rejects a non-Doc file (a Sheet/Slide/upload belongs to another connector);
+//   - reads the file's metadata (version + name + modifiedTime + mimeType);
 //   - if the version equals the cursor → nothing changed, return nothing and leave the
 //     cursor untouched (the engine won't re-save it);
-//   - otherwise export the doc as markdown, emit one RawContent, and stage the new
-//     version on the cursor (the engine persists it only after the file is written, §8.1).
+//   - otherwise fetch by type — a native Google Doc is exported to markdown, an uploaded
+//     file (docx/pdf/…) is downloaded as-is, other native Workspace types error — emit
+//     one RawContent, and stage the new version on the cursor (persisted only after the
+//     file is written, §8.1).
 //
 // existing is unused: unlike date/hash connectors, gdoc's "what's new" is the Drive
 // version alone, carried entirely by the cursor.
@@ -104,27 +110,34 @@ func (c Connector) Pull(ctx context.Context, cfg api.SourceConfig, _ api.Existin
 	if err != nil {
 		return nil, err
 	}
-	if meta.MimeType != docsMIME {
-		return nil, fmt.Errorf("gdoc: %s is a %q, not a Google Doc — use the connector for that type", params.DocID, meta.MimeType)
-	}
 
-	// Change-token check: same version as last run → nothing to do. Leave the cursor
-	// unchanged so the engine skips the (no-op) save.
+	// Change-token check first (applies to both fetch paths): same version as last run
+	// → nothing to do. Leave the cursor unchanged so the engine skips the no-op save.
 	if meta.Version != "" && meta.Version == cursor.Get() {
 		return nil, nil
 	}
 
-	body, err := c.export(ctx, params.DocID)
-	if err != nil {
-		return nil, err
-	}
-
-	rc := api.RawContent{
-		SourceID: params.DocID, // stable: one doc per source
-		MIME:     exportMIME,
-		Ext:      "md",
-		Bytes:    body,
-		Title:    meta.Name,
+	rc := api.RawContent{SourceID: params.DocID, Title: meta.Name} // one file per source
+	switch {
+	case meta.MimeType == docsMIME: // native Google Doc → export to markdown
+		body, err := c.export(ctx, params.DocID)
+		if err != nil {
+			return nil, err
+		}
+		rc.MIME, rc.Ext, rc.Bytes = exportMIME, "md", body
+	case strings.HasPrefix(meta.MimeType, googleNativePrefix): // Sheet/Slides/etc.
+		// Other native Workspace types need type-specific export (CSV, PDF, …), which is
+		// out of scope here — surface a clear error instead of a wrong download.
+		return nil, fmt.Errorf("gdoc: %s is a %q (a Google Workspace file); only Google Docs are exported", params.DocID, meta.MimeType)
+	default: // uploaded/binary file (docx, pdf, …) → download the raw bytes as-is
+		body, err := c.download(ctx, params.DocID)
+		if err != nil {
+			return nil, err
+		}
+		rc.MIME, rc.Ext, rc.Bytes = meta.MimeType, fileExt(meta.Name, meta.MimeType), body
+		// The Drive name carries the file extension (e.g. "SOW.docx"); drop it so the
+		// title (and any {title}-based filename) isn't "SOW.docx.md".
+		rc.Title = strings.TrimSuffix(meta.Name, filepath.Ext(meta.Name))
 	}
 	if t, err := time.Parse(time.RFC3339, meta.ModifiedTime); err == nil {
 		rc.OccurredAt = &t
@@ -159,7 +172,7 @@ func (c Connector) fetchMeta(ctx context.Context, docID string) (fileMeta, error
 	return m, nil
 }
 
-// export does files.export, rendering the doc to markdown bytes.
+// export does files.export, rendering a native Google Doc to markdown bytes.
 func (c Connector) export(ctx context.Context, docID string) ([]byte, error) {
 	q := url.Values{}
 	q.Set("mimeType", exportMIME)
@@ -173,6 +186,45 @@ func (c Connector) export(ctx context.Context, docID string) ([]byte, error) {
 		return nil, fmt.Errorf("gdoc: read export: %w", err)
 	}
 	return body, nil
+}
+
+// download does files.get?alt=media, returning an uploaded file's raw bytes. v1 has no
+// size cap (Drive export/download is bounded by the account); a huge file just uses more
+// memory for one pull.
+func (c Connector) download(ctx context.Context, docID string) ([]byte, error) {
+	q := url.Values{}
+	q.Set("alt", "media")
+	resp, err := c.authGet(ctx, driveBaseURL+"/files/"+url.PathEscape(docID)+"?"+q.Encode(), "files.get media")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("gdoc: read download: %w", err)
+	}
+	return body, nil
+}
+
+// fileExt picks the raw/ file extension for a downloaded file: the file name's own
+// extension when present (Drive keeps it for uploads, e.g. "SOW.docx"), else a mapping
+// from a few common mime types, else "bin".
+func fileExt(name, mimeType string) string {
+	if e := strings.TrimPrefix(filepath.Ext(name), "."); e != "" {
+		return strings.ToLower(e)
+	}
+	switch mimeType {
+	case "application/pdf":
+		return "pdf"
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return "docx"
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return "xlsx"
+	case "text/plain":
+		return "txt"
+	default:
+		return "bin"
+	}
 }
 
 // authGet fetches a fresh Bearer and does one authorized GET, returning the response on

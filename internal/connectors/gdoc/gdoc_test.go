@@ -164,20 +164,63 @@ func TestPullUnchangedVersionNoop(t *testing.T) {
 	}
 }
 
-// Pointing gdoc at a non-Doc (e.g. a Sheet) errors clearly and does not export.
-func TestPullRejectsNonDoc(t *testing.T) {
+// An uploaded file (a .docx in Drive) is DOWNLOADED as-is (not exported), with its bytes
+// and an extension derived from the file name.
+func TestPullDownloadsUploadedFile(t *testing.T) {
+	const docxMIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	var exported bool
 	c := testConn(func(r *http.Request) (*http.Response, error) {
-		if strings.Contains(r.URL.Path, "/export") {
+		switch {
+		case strings.Contains(r.URL.Path, "/export"):
 			exported = true
+			return resp(200, "should not happen"), nil
+		case r.URL.Query().Get("alt") == "media": // download
+			return resp(200, "PK\x03\x04rawdocxbytes"), nil
+		default: // files.get metadata
+			return resp(200, `{"version":"9","name":"SOW.docx","modifiedTime":"2026-07-30T12:00:00Z","mimeType":"`+docxMIME+`"}`), nil
+		}
+	})
+	cur := &fakeCursor{}
+	got, err := c.Pull(context.Background(), srcCfg("file1"), noExisting{}, cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d RawContent, want 1", len(got))
+	}
+	rc := got[0]
+	if exported {
+		t.Fatal("exported an uploaded file (should download)")
+	}
+	if rc.Ext != "docx" || rc.MIME != docxMIME {
+		t.Fatalf("bad type: ext=%q mime=%q, want docx", rc.Ext, rc.MIME)
+	}
+	if rc.Title != "SOW" { // extension stripped from the Drive name "SOW.docx"
+		t.Fatalf("title = %q, want SOW (extension stripped)", rc.Title)
+	}
+	if string(rc.Bytes) != "PK\x03\x04rawdocxbytes" {
+		t.Fatalf("bytes = %q, want the downloaded content", rc.Bytes)
+	}
+	if cur.Get() != "9" || !cur.Changed() {
+		t.Fatalf("cursor = %q changed=%v, want 9/true", cur.Get(), cur.Changed())
+	}
+}
+
+// A non-Doc native Workspace type (e.g. a Sheet) errors clearly and neither exports nor
+// downloads.
+func TestPullRejectsOtherGoogleType(t *testing.T) {
+	var fetched bool
+	c := testConn(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/export") || r.URL.Query().Get("alt") == "media" {
+			fetched = true
 		}
 		return resp(200, `{"version":"7","name":"Budget","mimeType":"application/vnd.google-apps.spreadsheet"}`), nil
 	})
 	if _, err := c.Pull(context.Background(), srcCfg("sheet1"), noExisting{}, &fakeCursor{}); err == nil {
-		t.Fatal("want error for a non-Doc file, got nil")
+		t.Fatal("want error for a non-Doc Workspace file, got nil")
 	}
-	if exported {
-		t.Fatal("exported a non-Doc file")
+	if fetched {
+		t.Fatal("fetched content for an unsupported Workspace type")
 	}
 }
 
