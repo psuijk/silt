@@ -194,9 +194,10 @@ func (s *Server) lastUpdated(project string) string {
 }
 
 type sourceJSON struct {
-	Key  string `json:"key"`
-	Type string `json:"type"`
-	Dest string `json:"dest"`
+	Key    string `json:"key"`
+	Type   string `json:"type"`
+	Dest   string `json:"dest"`
+	Synced bool   `json:"synced"` // has been through a run; false = never synced (uninitialized)
 }
 
 type projectDetailJSON struct {
@@ -249,16 +250,29 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleGetProject returns one project's id + its flattened source list (GET
-// /projects/{project}) — what the UI shows as a project's rows.
+// /projects/{project}) — what the UI shows as a project's rows. Each source is marked
+// synced once it has been through a run (a freshly-added source hasn't; the UI flags it
+// "uninitialized" so the user knows to hit Update).
 func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.store.LoadConfig(r.PathValue("project"))
+	project := r.PathValue("project")
+	cfg, err := s.store.LoadConfig(project)
 	if err != nil {
 		http.Error(w, "project: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	// Update runs ALL sources, so any source that has ever run appears in the last run's
+	// report; a source not in it has never been synced.
+	ran := map[string]bool{}
+	if rep, ok, err := s.store.LastRunReport(project); err == nil && ok {
+		for _, sr := range rep.Sources {
+			ran[sr.Key] = true
+		}
+	}
+
 	out := projectDetailJSON{ID: cfg.ID, UpdatedAt: s.lastUpdated(cfg.ID), Sources: []sourceJSON{}}
 	for _, sc := range cfg.Sources() {
-		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest})
+		out.Sources = append(out.Sources, sourceJSON{Key: sc.Key, Type: sc.Type, Dest: sc.Dest, Synced: ran[sc.Key]})
 	}
 	writeJSON(w, out)
 }

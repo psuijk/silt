@@ -519,6 +519,39 @@ func TestHandleGetProject(t *testing.T) {
 	}
 }
 
+// A source is "synced" once it's appeared in a run; one that hasn't is uninitialized.
+func TestHandleGetProjectMarksSynced(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{
+		sources: []api.SourceConfig{
+			{Key: "ran", Type: "gdoc", Dest: "d"},
+			{Key: "fresh", Type: "local", Dest: "d"},
+		},
+		lastRunReport: api.RunReport{Sources: []api.SourceReport{{Key: "ran"}}},
+		lastReportOK:  true,
+	}, &fakeConns{})
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/p", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	var got struct {
+		Sources []struct {
+			Key    string `json:"key"`
+			Synced bool   `json:"synced"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]bool{}
+	for _, s := range got.Sources {
+		m[s.Key] = s.Synced
+	}
+	if !m["ran"] || m["fresh"] {
+		t.Fatalf("synced flags = %+v; want ran=true, fresh=false", m)
+	}
+}
+
 // GET /projects/{project}/artifacts returns indexed docs with vault-relative paths.
 func TestHandleGetArtifacts(t *testing.T) {
 	occ := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)

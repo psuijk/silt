@@ -15,7 +15,12 @@ pub struct Project {
 
 #[derive(Deserialize, Clone, PartialEq)]
 pub struct Source {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub kind: String,
     pub dest: String,
+    #[serde(default)]
+    pub synced: bool, // false = never been through a run (uninitialized)
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -30,6 +35,8 @@ pub struct ProjectDetail {
 pub struct Artifact {
     pub path: String, // vault-relative, e.g. "raw/transcripts/2026-07/x.txt"
     pub title: String,
+    #[serde(rename = "type")]
+    pub kind: String, // source connector type (gdoc, readai, …)
     pub date: String,
 }
 
@@ -116,6 +123,19 @@ pub async fn project(id: String) -> Result<ProjectDetail, String> {
         .json::<ProjectDetail>()
         .await
         .map_err(|e| e.to_string())
+}
+
+// payload fetches the composed manifest (markdown) — the pointer list the LLM would
+// sync. Read-only; does not advance the ingestion watermark.
+pub async fn payload(project: String) -> Result<String, String> {
+    let resp = reqwest::get(format!("{SILT_API}/payload/{project}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        resp.text().await.map_err(|e| e.to_string())
+    } else {
+        Err(format!("server returned {}", resp.status()))
+    }
 }
 
 pub async fn artifacts(id: String) -> Result<Vec<Artifact>, String> {

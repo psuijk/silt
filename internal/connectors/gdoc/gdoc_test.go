@@ -2,6 +2,7 @@ package gdoc
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -34,6 +35,25 @@ func TestParseConfigDecodesDocID(t *testing.T) {
 	}
 	if cfg := got.(config); cfg.DocID != "1AbCxyz" {
 		t.Fatalf("doc_id = %q, want 1AbCxyz", cfg.DocID)
+	}
+}
+
+// A pasted Google URL (Docs or Drive) has its id extracted; a bare id passes through.
+func TestParseConfigExtractsDocIDFromURL(t *testing.T) {
+	cases := map[string]string{
+		"https://docs.google.com/document/d/1AbCxyz/edit":                "1AbCxyz",
+		"https://docs.google.com/document/d/1AbCxyz/edit#heading=h.foo":  "1AbCxyz",
+		"https://drive.google.com/file/d/1AbCxyz/view?usp=sharing":       "1AbCxyz",
+		"1AbCxyz": "1AbCxyz",
+	}
+	for in, want := range cases {
+		got, err := Connector{}.ParseConfig(block(t, fmt.Sprintf("doc_id: %q\n", in)))
+		if err != nil {
+			t.Fatalf("%s: %v", in, err)
+		}
+		if cfg := got.(config); cfg.DocID != want {
+			t.Fatalf("%s -> %q, want %q", in, cfg.DocID, want)
+		}
 	}
 }
 

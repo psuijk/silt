@@ -2,7 +2,7 @@
 //! (last-updated + Update button + live status), and the new-source form.
 use crate::api::{self, Project, SourceOutcome};
 use crate::state::{Refresh, Updating};
-use crate::tree::{build_tree, doc_count, FileRow, Folder};
+use crate::tree::{build_tree, doc_count, is_single_doc, FileRow, Folder};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
@@ -275,6 +275,7 @@ fn ProjectCard(project: Project, on_select: EventHandler<String>) -> Element {
 pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
     let mut refresh = use_context::<Refresh>();
     let mut show_form = use_signal(|| false);
+    let mut show_payload = use_signal(|| false);
 
     let did = id.clone();
     let detail = use_resource(move || {
@@ -289,13 +290,25 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
         async move { api::artifacts(aid).await }
     });
 
-    let (updated_at, dests) = match &*detail.read_unchecked() {
-        Some(Ok(d)) => (
-            d.updated_at.clone(),
-            d.sources.iter().map(|s| s.dest.clone()).collect::<Vec<_>>(),
-        ),
-        _ => (String::new(), vec![]),
+    let (updated_at, sources) = match &*detail.read_unchecked() {
+        Some(Ok(d)) => (d.updated_at.clone(), d.sources.clone()),
+        _ => (String::new(), Vec::new()),
     };
+    let dests: Vec<String> = sources.iter().map(|s| s.dest.clone()).collect();
+
+    // Per-dest-folder decorations for the tree: a many-doc source contributes its type
+    // pill to its folder; any never-synced source marks its folder "uninitialized".
+    // (Single-doc sources put their type pill on the file row instead.)
+    let mut folder_info: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    for s in &sources {
+        let e = folder_info.entry(s.dest.clone()).or_insert((None, false));
+        if !is_single_doc(&s.kind) {
+            e.0 = Some(s.kind.clone());
+        }
+        if !s.synced {
+            e.1 = true;
+        }
+    }
 
     rsx! {
         button { class: "back", onclick: move |_| on_back.call(()),
@@ -309,6 +322,7 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
             }
             div { class: "detail-actions",
                 button { class: "btn-ghost", onclick: move |_| show_form.set(!show_form()), "+ New source" }
+                button { class: "btn-ghost", onclick: move |_| show_payload.set(true), "Payload" }
                 UpdateButton { id: id.clone() }
             }
         }
@@ -335,12 +349,53 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
                     div { class: "section-label", "documents · {doc_count(&root)}" }
                     div { class: "tree",
                         for (name, child) in root.folders.iter() {
-                            Folder { key: "{name}", name: name.clone(), node: child.clone() }
+                            Folder {
+                                key: "{name}",
+                                name: name.clone(),
+                                node: child.clone(),
+                                pill: folder_info.get(name).and_then(|(p, _)| p.clone()),
+                                uninit: folder_info.get(name).map(|(_, u)| *u).unwrap_or(false),
+                            }
                         }
                         for f in root.files.iter() {
                             FileRow { key: "{f.name}", file: f.clone() }
                         }
                     }
+                }
+            }
+        }
+
+        if show_payload() {
+            PayloadModal { id: id.clone(), on_close: move |_| show_payload.set(false) }
+        }
+    }
+}
+
+// PayloadModal shows the composed manifest — the pointer list the LLM would sync (the
+// delta since last ingestion). Read-only; opening it doesn't advance the watermark.
+#[component]
+fn PayloadModal(id: String, on_close: EventHandler<()>) -> Element {
+    let pid = id.clone();
+    let payload = use_resource(move || {
+        let pid = pid.clone();
+        async move { api::payload(pid).await }
+    });
+    rsx! {
+        div { class: "modal-overlay", onclick: move |_| on_close.call(()),
+            div { class: "modal", onclick: move |e: Event<MouseData>| e.stop_propagation(),
+                div { class: "modal-head",
+                    div { class: "modal-title", "payload — what the LLM would sync" }
+                    button { class: "modal-close", onclick: move |_| on_close.call(()), "✕" }
+                }
+                match &*payload.read_unchecked() {
+                    None => rsx! { p { class: "muted", "Loading…" } },
+                    Some(Err(e)) => rsx! { StatusMsg { kind: "error", text: "{e}" } },
+                    Some(Ok(text)) if text.trim().is_empty() => rsx! {
+                        StatusMsg { kind: "empty", text: "Nothing new to sync." }
+                    },
+                    Some(Ok(text)) => rsx! {
+                        pre { class: "modal-payload mono", "{text}" }
+                    },
                 }
             }
         }
@@ -559,7 +614,7 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
                 }
             }
             match typ().as_str() {
-                "gdoc" => rsx! { Field { label: "doc id", placeholder: "1AbC…", value: doc_id } },
+                "gdoc" => rsx! { Field { label: "doc link", placeholder: "paste the Google Doc / Drive link", value: doc_id } },
                 "local" => rsx! {
                     Field { label: "glob", placeholder: "inbox/*.md", value: glob }
                     PickRow { glob }
