@@ -94,3 +94,40 @@ func (s *Store) SaveConfig(project string, cfg api.ProjectConfig) error {
 	}
 	return nil
 }
+
+// DeleteProject removes a project and all its data — config/registry row, index, cursors,
+// run history, watermark (source_cache cascades from raw_artifact). silt just forgets the
+// project; the vault's raw/ files on disk are left untouched.
+func (s *Store) DeleteProject(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: DeleteProject %q: %w", id, err)
+	}
+	defer tx.Rollback()
+	for _, t := range []string{"raw_artifact", "cursor", "ingest_watermark", "run"} {
+		if _, err := tx.Exec("DELETE FROM "+t+" WHERE project=?", id); err != nil {
+			return fmt.Errorf("store: DeleteProject %q (%s): %w", id, t, err)
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM project WHERE id=?", id); err != nil {
+		return fmt.Errorf("store: DeleteProject %q: %w", id, err)
+	}
+	return tx.Commit()
+}
+
+// DeleteSourceData removes a source's indexed artifacts + cursor (identity = source_key
+// within a project). The config entry is removed separately (SaveConfig); raw/ files on
+// disk are left in place.
+func (s *Store) DeleteSourceData(project, sourceKey string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: DeleteSourceData: %w", err)
+	}
+	defer tx.Rollback()
+	for _, t := range []string{"raw_artifact", "cursor"} {
+		if _, err := tx.Exec("DELETE FROM "+t+" WHERE project=? AND source_key=?", project, sourceKey); err != nil {
+			return fmt.Errorf("store: DeleteSourceData %s: %w", t, err)
+		}
+	}
+	return tx.Commit()
+}

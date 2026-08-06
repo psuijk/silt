@@ -7,9 +7,11 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -184,6 +186,26 @@ func (m *Manager) Begin(provider string) (string, error) {
 		log.Printf("silt: connect %q: connected", provider)
 	}()
 	return pa.AuthURL, nil
+}
+
+// Disconnect clears a provider's connection: it empties the live token source and
+// removes the persisted token, so the provider reverts to "not connected" (its pulls
+// then fail with a clear auth error until reconnected).
+func (m *Manager) Disconnect(provider string) error {
+	m.mu.RLock()
+	reg, ok := m.providers[provider]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("connect: unknown provider %q", provider)
+	}
+	reg.src.Set(nil)
+	reg.mu.Lock()
+	reg.connecting, reg.lastErr = false, ""
+	reg.mu.Unlock()
+	if err := os.Remove(reg.p.TokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("connect: remove token for %q: %w", provider, err)
+	}
+	return nil
 }
 
 // refreshSource builds the ongoing RefreshSource for a provider. clientID/clientSecret

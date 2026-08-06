@@ -103,13 +103,16 @@ func (f fakeProjects) LastRunReport(string) (api.RunReport, bool, error) {
 }
 
 func (f fakeProjects) SaveConfig(string, api.ProjectConfig) error { return nil }
+func (f fakeProjects) DeleteProject(string) error                 { return nil }
+func (f fakeProjects) DeleteSourceData(string, string) error      { return nil }
 
 // fakeConns is a stand-in connection manager: List returns canned state, Begin records
 // calls and returns a canned consent URL (or fails if beginErr is set).
 type fakeConns struct {
-	list     []api.Connection
-	beginErr error
-	begun    []string
+	list         []api.Connection
+	beginErr     error
+	begun        []string
+	disconnected []string
 }
 
 func (f *fakeConns) List() []api.Connection { return f.list }
@@ -119,6 +122,10 @@ func (f *fakeConns) Begin(provider string) (string, error) {
 	}
 	f.begun = append(f.begun, provider)
 	return "https://auth.example/consent?x=1", nil
+}
+func (f *fakeConns) Disconnect(provider string) error {
+	f.disconnected = append(f.disconnected, provider)
+	return nil
 }
 
 // --- orchestration ---------------------------------------------------------
@@ -425,6 +432,52 @@ func TestHandleAddSourceDuplicateKeyIs409(t *testing.T) {
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status %d, want 409 for a duplicate source key", rec.Code)
+	}
+}
+
+// DELETE /connect/{provider} clears that provider's connection.
+func TestHandleDisconnect(t *testing.T) {
+	conns := &fakeConns{}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, conns)
+	req := httptest.NewRequest(http.MethodDelete, "/connect/gdoc", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204", rec.Code)
+	}
+	if len(conns.disconnected) != 1 || conns.disconnected[0] != "gdoc" {
+		t.Fatalf("Disconnect calls = %v; want [gdoc]", conns.disconnected)
+	}
+}
+
+// DELETE /projects/{project} removes the project (204).
+func TestHandleDeleteProject(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
+	req := httptest.NewRequest(http.MethodDelete, "/projects/p", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204", rec.Code)
+	}
+}
+
+// DELETE /projects/{project}/sources/{key} removes an existing source (204); a missing
+// key is a 404.
+func TestHandleDeleteSource(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{sources: []api.SourceConfig{
+		{Key: "spec", Type: "gdoc", Dest: "refs"},
+	}}, &fakeConns{})
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/projects/p/sources/spec", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete existing: status %d, want 204", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/projects/p/sources/nope", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("delete missing: status %d, want 404", rec.Code)
 	}
 }
 
