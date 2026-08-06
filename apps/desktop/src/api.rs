@@ -33,6 +33,69 @@ pub struct Artifact {
     pub date: String,
 }
 
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct Connection {
+    pub provider: String,
+    pub connected: bool,
+}
+
+// SourceOutcome is one source's result in a project's most recent run.
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct SourceOutcome {
+    pub source: String,
+    pub written: i64,
+    pub pulled: i64,
+    pub failed: i64,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+pub async fn last_run(project: String) -> Result<Vec<SourceOutcome>, String> {
+    reqwest::get(format!("{SILT_API}/projects/{project}/lastrun"))
+        .await
+        .map_err(|e| e.to_string())?
+        .json::<Vec<SourceOutcome>>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn connections() -> Result<Vec<Connection>, String> {
+    reqwest::get(format!("{SILT_API}/connections"))
+        .await
+        .map_err(|e| e.to_string())?
+        .json::<Vec<Connection>>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct ConnectStarted {
+    #[serde(rename = "authorizeUrl")]
+    authorize_url: String,
+}
+
+// connect begins a provider's OAuth flow and returns the consent URL the caller should
+// open in the user's browser. The backend awaits the redirect in the background; the
+// caller then polls `connections()` until the provider reports connected.
+pub async fn connect(provider: String) -> Result<String, String> {
+    let resp = reqwest::Client::new()
+        .post(format!("{SILT_API}/connect/{provider}"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        let started = resp
+            .json::<ConnectStarted>()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(started.authorize_url)
+    } else {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("{code}: {}", body.trim()))
+    }
+}
+
 pub async fn projects() -> Result<Vec<Project>, String> {
     reqwest::get(format!("{SILT_API}/projects"))
         .await

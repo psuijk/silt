@@ -29,13 +29,20 @@ html, body {
 
 .app { max-width: 680px; margin: 0 auto; padding: 40px 24px 64px; }
 
-.brand { display: flex; align-items: baseline; gap: 10px; margin-bottom: 28px; }
+.brand { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 28px; }
+.brand-left { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
 .wordmark {
   font-size: 24px; font-weight: 700; letter-spacing: -0.02em;
   background: linear-gradient(120deg, #b6a9ff, #8b7cf6);
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
 .tagline { color: var(--faint); font-size: 12.5px; letter-spacing: 0.02em; }
+.nav-link {
+  background: none; border: 1px solid transparent; color: var(--muted); cursor: pointer;
+  font-size: 13px; font-weight: 500; padding: 5px 10px; border-radius: 7px; transition: all 0.14s;
+}
+.nav-link:hover { color: var(--text); background: var(--surface); border-color: var(--border); }
+.pill-ok { color: var(--accent); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 
 .list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .list-head .section-label { margin-bottom: 0; }
@@ -144,6 +151,14 @@ select.input {
   font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 8px; cursor: pointer; transition: all 0.14s;
 }
 .btn-ghost:hover { color: var(--text); border-color: var(--border-hover); }
+
+/* last-run log (per-source outcome + errors) */
+.runlog { display: flex; flex-direction: column; gap: 4px; margin-bottom: 22px; }
+.runrow { display: flex; align-items: flex-start; gap: 10px; padding: 7px 9px; background: var(--surface); border-radius: 8px; }
+.run-dot { width: 6px; height: 6px; border-radius: 50%; margin-top: 6px; flex-shrink: 0; }
+.run-dot.ok { background: #4ade80; }
+.run-dot.err { background: var(--danger); }
+.run-err { color: var(--danger); font-size: 12px; margin-top: 3px; font-family: var(--mono); word-break: break-word; }
 
 .status { padding: 18px; border-radius: 10px; font-size: 13px; text-align: center; }
 .status-empty { color: var(--muted); border: 1px dashed var(--border); }
