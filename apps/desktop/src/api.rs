@@ -37,6 +37,10 @@ pub struct Artifact {
 pub struct Connection {
     pub provider: String,
     pub connected: bool,
+    #[serde(default)]
+    pub connecting: bool,
+    #[serde(default)]
+    pub error: String,
 }
 
 // SourceOutcome is one source's result in a project's most recent run.
@@ -148,14 +152,14 @@ pub async fn create_project(id: String, vault_path: String) -> Result<(), String
     }
 }
 
+// add_source adds a source; the server derives a unique key (the UI doesn't ask for one).
 pub async fn add_source(
     id: String,
-    key: String,
     dest: String,
     typ: String,
     config: std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    let body = serde_json::json!({ "key": key, "dest": dest, "type": typ, "config": config });
+    let body = serde_json::json!({ "dest": dest, "type": typ, "config": config });
     let resp = reqwest::Client::new()
         .post(format!("{SILT_API}/projects/{id}/sources"))
         .json(&body)
