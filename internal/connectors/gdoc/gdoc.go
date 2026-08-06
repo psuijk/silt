@@ -82,10 +82,27 @@ func (Connector) ParseConfig(raw yaml.Node) (any, error) {
 			return nil, fmt.Errorf("gdoc config: %w", err)
 		}
 	}
+	cfg.DocID = extractDocID(cfg.DocID) // accept a pasted URL or a raw id
 	if cfg.DocID == "" {
-		return nil, fmt.Errorf("gdoc config: `doc_id` is required")
+		return nil, fmt.Errorf("gdoc config: `doc_id` is required (a Google Doc/Drive link or its id)")
 	}
 	return cfg, nil
+}
+
+// extractDocID pulls the file id out of a pasted Google URL, or returns the value as-is
+// if it's already a bare id. Both docs.google.com/document/d/<id>/edit and
+// drive.google.com/file/d/<id>/view put the id right after "/d/".
+func extractDocID(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, "/d/"); i >= 0 {
+		rest := s[i+len("/d/"):]
+		// the id ends at the next path/query/fragment delimiter
+		for _, sep := range []string{"/", "?", "#"} {
+			rest, _, _ = strings.Cut(rest, sep)
+		}
+		return rest
+	}
+	return s
 }
 
 // Pull re-fetches the file only when Drive reports a new `version` (§4.3, change-token
