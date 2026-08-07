@@ -60,7 +60,7 @@ func (s *Store) PutRawArtifact(a api.RawArtifact) error {
 // ArtifactsForWindow returns pointer refs for the window (§4.4). Latest-only means
 // "latest" and "all" are the same set (one row per item); "" defaults to the delta.
 func (s *Store) ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error) {
-	q := `SELECT source_key, source_type, payload_path, title, occurred_at, fetched_at
+	q := `SELECT source_key, source_type, payload_path, title, occurred_at, fetched_at, seq
 	      FROM raw_artifact WHERE project=?`
 	args := []any{project}
 
@@ -85,7 +85,7 @@ func (s *Store) ArtifactsForWindow(project string, w api.Window) ([]api.Artifact
 	for rows.Next() {
 		var r api.ArtifactRef
 		var occ sql.NullTime
-		if err := rows.Scan(&r.SourceKey, &r.SourceType, &r.Path, &r.Title, &occ, &r.FetchedAt); err != nil {
+		if err := rows.Scan(&r.SourceKey, &r.SourceType, &r.Path, &r.Title, &occ, &r.FetchedAt, &r.Seq); err != nil {
 			return nil, fmt.Errorf("store: ArtifactsForWindow scan: %w", err)
 		}
 		if occ.Valid {

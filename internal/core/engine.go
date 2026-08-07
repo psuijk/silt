@@ -127,6 +127,41 @@ func (e *Engine) Payload(project string) (string, error) {
 	return w.Render(refs, cfg.Output)
 }
 
+// PendingStatus reports a project's un-ingested delta (0021): the count, the ack Mark
+// (max Seq in the delta), and the newest source date among pending items. It is the
+// cheap "should I ingest?" check the agent surface exposes as silt_status — it composes
+// no payload text, just reads the delta refs. Nothing pending → zero-value status.
+func (e *Engine) PendingStatus(project string) (api.PendingStatus, error) {
+	refs, err := e.store.ArtifactsForWindow(project, api.WindowSinceLastIngestion)
+	if err != nil {
+		return api.PendingStatus{}, err
+	}
+	st := api.PendingStatus{Pending: len(refs)}
+	for i := range refs {
+		if refs[i].Seq > st.Mark {
+			st.Mark = refs[i].Seq
+		}
+		when := refs[i].FetchedAt
+		if refs[i].OccurredAt != nil {
+			when = *refs[i].OccurredAt
+		}
+		if st.LatestOccurred == nil || when.After(*st.LatestOccurred) {
+			w := when
+			st.LatestOccurred = &w
+		}
+	}
+	return st, nil
+}
+
+// Ack advances a project's ingestion watermark to mark (0011/0021) — the ONLY operation
+// that does; a run never advances it. The mark is the value the consumer read from its
+// payload (max Seq in that delta), so silt marks exactly what the agent saw, not
+// whatever is pending now. Idempotent: AdvanceIngested takes MAX, so a stale or repeated
+// mark is a no-op and never moves the watermark backward.
+func (e *Engine) Ack(project string, mark api.Seq) error {
+	return e.store.AdvanceIngested(project, mark)
+}
+
 // run is the per-pass state threaded through the folder walk, so the walk and the
 // per-source steps aren't many-argument functions. The Engine itself stays
 // stateless across runs (§8.1).

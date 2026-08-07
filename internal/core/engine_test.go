@@ -23,6 +23,7 @@ type fakeStore struct {
 	saved     map[string]string // source_key -> cursor token
 	recorded  *api.RunReport
 	refs      []api.ArtifactRef // returned by ArtifactsForWindow (for Payload)
+	acked     api.Seq           // last watermark set via AdvanceIngested (idempotent MAX)
 }
 
 func (f *fakeStore) LoadConfig(string) (api.ProjectConfig, error) { return f.cfg, nil }
@@ -36,6 +37,12 @@ func (f *fakeStore) PutRawArtifact(a api.RawArtifact) error           { f.puts =
 func (f *fakeStore) RecordRun(r api.RunReport) error                  { f.recorded = &r; return nil }
 func (f *fakeStore) ArtifactsForWindow(string, api.Window) ([]api.ArtifactRef, error) {
 	return f.refs, nil
+}
+func (f *fakeStore) AdvanceIngested(_ string, upTo api.Seq) error {
+	if upTo > f.acked { // mirror the real store's MAX semantics: never moves backward
+		f.acked = upTo
+	}
+	return nil
 }
 
 type fakeExisting struct{}
@@ -499,5 +506,60 @@ func TestPayloadErrorsOnUnknownWriter(t *testing.T) {
 	store := &fakeStore{cfg: api.ProjectConfig{ID: "p", Output: api.OutputConfig{Format: "nope"}}, vaultPath: "/vault"}
 	if _, err := payloadEngine(store, api.NewRegistry[api.ManifestWriter]()).Payload("p"); err == nil {
 		t.Fatal("want error for unregistered writer")
+	}
+}
+
+// PendingStatus summarizes the delta: count, the ack Mark (max Seq), and the newest
+// source date among pending items.
+func TestPendingStatus(t *testing.T) {
+	older := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	store := &fakeStore{refs: []api.ArtifactRef{
+		{SourceKey: "a", Seq: 3, OccurredAt: &older},
+		{SourceKey: "b", Seq: 7, OccurredAt: &newer}, // highest seq + latest date
+		{SourceKey: "c", Seq: 5, OccurredAt: &older},
+	}}
+	st, err := payloadEngine(store, nil).PendingStatus("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Pending != 3 {
+		t.Fatalf("Pending = %d, want 3", st.Pending)
+	}
+	if st.Mark != 7 {
+		t.Fatalf("Mark = %d, want 7 (max Seq in the delta)", st.Mark)
+	}
+	if st.LatestOccurred == nil || !st.LatestOccurred.Equal(newer) {
+		t.Fatalf("LatestOccurred = %v, want %v", st.LatestOccurred, newer)
+	}
+}
+
+// Nothing pending → zero-value status (Mark 0, no date), so an agent skips the ack.
+func TestPendingStatusEmpty(t *testing.T) {
+	st, err := payloadEngine(&fakeStore{}, nil).PendingStatus("p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Pending != 0 || st.Mark != 0 || st.LatestOccurred != nil {
+		t.Fatalf("empty delta = %+v, want zero-value status", st)
+	}
+}
+
+// Ack advances the watermark to the mark and is idempotent: a lower/repeated mark never
+// moves it backward (the real store takes MAX).
+func TestAckAdvancesWatermarkIdempotently(t *testing.T) {
+	store := &fakeStore{}
+	e := payloadEngine(store, nil)
+	if err := e.Ack("p", 7); err != nil {
+		t.Fatal(err)
+	}
+	if store.acked != 7 {
+		t.Fatalf("acked = %d, want 7", store.acked)
+	}
+	if err := e.Ack("p", 4); err != nil { // stale mark
+		t.Fatal(err)
+	}
+	if store.acked != 7 {
+		t.Fatalf("acked = %d after stale ack, want 7 (never moves backward)", store.acked)
 	}
 }
