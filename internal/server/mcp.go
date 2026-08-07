@@ -6,8 +6,10 @@ package server
 // one JSON-RPC message and gets one JSON reply, and GET — the optional server→client
 // stream — is answered 405, which well-behaved clients accept and fall back to POST-only.
 //
-// This file is the TRANSPORT + lifecycle only (increment 2): initialize / initialized /
-// ping / tools-list (empty). tools/call and the real silt_* tools land next.
+// Scope so far: the transport + lifecycle (initialize / initialized / ping), plus the
+// tool registry — tools/list advertises the silt_* tools with their input schemas and
+// tools/call dispatches to them. The tool HANDLERS are wired in following sub-steps;
+// until then a declared tool answers tools/call with an isError "not implemented".
 
 import (
 	"encoding/json"
@@ -28,6 +30,7 @@ const (
 	rpcParseError     = -32700
 	rpcInvalidRequest = -32600
 	rpcMethodNotFound = -32601
+	rpcInvalidParams  = -32602
 	rpcInternalError  = -32603
 )
 
@@ -103,8 +106,9 @@ func (s *Server) dispatchMCP(req *jsonrpcRequest) (any, *jsonrpcError) {
 	case "ping":
 		return struct{}{}, nil
 	case "tools/list":
-		// No tools registered yet (increment 3). An empty list is a valid, complete reply.
-		return map[string]any{"tools": []any{}}, nil
+		return s.mcpToolsList(), nil
+	case "tools/call":
+		return s.mcpToolsCall(req.Params)
 	default:
 		return nil, &jsonrpcError{Code: rpcMethodNotFound, Message: "method not found: " + req.Method}
 	}
@@ -127,6 +131,128 @@ func (s *Server) mcpInitialize(params json.RawMessage) any {
 		"capabilities":    map[string]any{"tools": map[string]any{}},
 		"serverInfo":      map[string]any{"name": mcpServerName, "version": mcpServerVersion},
 	}
+}
+
+// --- tools ------------------------------------------------------------------
+
+// mcpTool is one registered MCP tool: the identity + input schema advertised by
+// tools/list, and the handler invoked by tools/call. A nil handler means "declared but
+// not wired yet" — tools/call answers with an isError result rather than running it.
+type mcpTool struct {
+	name        string
+	description string
+	inputSchema map[string]any                                            // JSON Schema for the arguments object
+	handler     func(args json.RawMessage) (mcpToolResult, *jsonrpcError) // wired in 3.2 / 3.3
+}
+
+// mcpToolResult is a tools/call result: a list of content blocks (we only emit text),
+// with isError distinguishing a tool-level failure (the model sees it and can react)
+// from a JSON-RPC protocol error.
+type mcpToolResult struct {
+	Content []mcpContent `json:"content"`
+	IsError bool         `json:"isError,omitempty"`
+}
+
+type mcpContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// textResult / errorResult build the two tool-result shapes we return.
+func textResult(s string) mcpToolResult {
+	return mcpToolResult{Content: []mcpContent{{Type: "text", Text: s}}}
+}
+func errorResult(s string) mcpToolResult {
+	return mcpToolResult{Content: []mcpContent{{Type: "text", Text: s}}, IsError: true}
+}
+
+// strProp / intProp are JSON-Schema property fragments; objectSchema assembles them into
+// an object schema with a required list. Kept tiny so each tool's schema reads clearly.
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+func objectSchema(props map[string]any, required ...string) map[string]any {
+	return map[string]any{"type": "object", "properties": props, "required": required}
+}
+
+// mcpTools is the tool registry (0021). Names, descriptions, and input schemas are the
+// agent-facing contract — the model reads the descriptions to know when/how to call —
+// so they live here in full now; the handlers are wired in the following sub-steps.
+func (s *Server) mcpTools() []mcpTool {
+	project := strProp("the silt project id — read it from the vault's silt.md")
+	return []mcpTool{
+		{
+			name:        "silt_status",
+			description: "Report a silt project's pending (un-ingested) changes: how many raw/ files are new or changed since the last ingestion, the newest source date, and the ingestion mark. Cheap — call it on interaction to decide whether to ingest.",
+			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
+			handler:     nil, // wired in 3.2
+		},
+		{
+			name:        "silt_get_payload",
+			description: "Get a silt project's payload: a manifest of pointers to the raw/ files new or changed since the last ingestion, plus an ingestion 'mark'. Open each listed file and merge it into wiki/, then call silt_ack_ingested with that mark.",
+			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
+			handler:     nil, // wired in 3.2
+		},
+		{
+			name:        "silt_ack_ingested",
+			description: "Mark a silt project's payload as ingested by advancing its watermark to 'mark' (the value from silt_get_payload). Removes those items from future payloads. Call only after you have merged them into the wiki.",
+			inputSchema: objectSchema(map[string]any{
+				"project": project,
+				"mark":    intProp("the ingestion mark returned by silt_get_payload"),
+			}, "project", "mark"),
+			handler: nil, // wired in 3.3
+		},
+		{
+			name:        "silt_update",
+			description: "Run a silt ingestion for a project now: pull new/changed source material into raw/. Does NOT mark anything ingested. Call silt_get_payload afterward to see what changed.",
+			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
+			handler:     nil, // wired in 3.3
+		},
+	}
+}
+
+// mcpToolsList answers tools/list with the registry's advertised contract.
+func (s *Server) mcpToolsList() any {
+	tools := s.mcpTools()
+	out := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, map[string]any{
+			"name":        t.name,
+			"description": t.description,
+			"inputSchema": t.inputSchema,
+		})
+	}
+	return map[string]any{"tools": out}
+}
+
+// mcpToolsCall dispatches tools/call: find the named tool, run its handler. An unknown
+// tool is invalid params (-32602); a declared-but-unwired tool returns an isError result
+// so the surface stays coherent while handlers are filled in.
+func (s *Server) mcpToolsCall(params json.RawMessage) (any, *jsonrpcError) {
+	var p struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &jsonrpcError{Code: rpcInvalidParams, Message: "invalid tools/call params"}
+	}
+	for _, t := range s.mcpTools() {
+		if t.name != p.Name {
+			continue
+		}
+		if t.handler == nil {
+			return errorResult("tool " + t.name + " is not implemented yet"), nil
+		}
+		res, rpcErr := t.handler(p.Arguments)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return res, nil
+	}
+	return nil, &jsonrpcError{Code: rpcInvalidParams, Message: "unknown tool: " + p.Name}
 }
 
 // writeRPCError writes a JSON-RPC error response. HTTP stays 200 — the transport

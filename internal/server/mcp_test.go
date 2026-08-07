@@ -66,16 +66,54 @@ func TestMCPInitializeDefaultsVersion(t *testing.T) {
 	}
 }
 
-// tools/list is valid before any tools exist: it returns an empty list, not an error.
-func TestMCPToolsListEmpty(t *testing.T) {
+// tools/list advertises the four silt tools with their input schemas.
+func TestMCPToolsListAdvertisesTools(t *testing.T) {
 	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
 	if resp.Error != nil {
 		t.Fatalf("unexpected error: %+v", resp.Error)
 	}
 	res, _ := resp.Result.(map[string]any)
 	tools, ok := res["tools"].([]any)
-	if !ok || len(tools) != 0 {
-		t.Fatalf("tools = %v, want empty slice", res["tools"])
+	if !ok {
+		t.Fatalf("tools not a list: %v", res["tools"])
+	}
+	names := map[string]map[string]any{}
+	for _, tl := range tools {
+		m, _ := tl.(map[string]any)
+		name, _ := m["name"].(string)
+		names[name] = m
+	}
+	for _, want := range []string{"silt_status", "silt_get_payload", "silt_ack_ingested", "silt_update"} {
+		if _, ok := names[want]; !ok {
+			t.Fatalf("tools/list missing %q; got %v", want, names)
+		}
+	}
+	// silt_ack_ingested requires project + mark in its schema.
+	schema, _ := names["silt_ack_ingested"]["inputSchema"].(map[string]any)
+	req, _ := schema["required"].([]any)
+	if len(req) != 2 {
+		t.Fatalf("silt_ack_ingested required = %v, want [project mark]", req)
+	}
+}
+
+// A declared-but-unwired tool call returns an isError result (not a protocol error), so
+// the surface is coherent while handlers are filled in (sub-steps 3.2/3.3).
+func TestMCPToolsCallStubIsError(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_status","arguments":{"project":"p"}}}`))
+	if resp.Error != nil {
+		t.Fatalf("unexpected protocol error: %+v", resp.Error)
+	}
+	res, _ := resp.Result.(map[string]any)
+	if isErr, _ := res["isError"].(bool); !isErr {
+		t.Fatalf("result isError = %v, want true (stub not implemented); result=%v", res["isError"], res)
+	}
+}
+
+// An unknown tool name is invalid params (-32602).
+func TestMCPToolsCallUnknownTool(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope","arguments":{}}}`))
+	if resp.Error == nil || resp.Error.Code != rpcInvalidParams {
+		t.Fatalf("error = %+v, want code %d", resp.Error, rpcInvalidParams)
 	}
 }
 
