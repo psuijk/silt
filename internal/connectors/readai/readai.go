@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -191,6 +192,10 @@ func (c Connector) Pull(ctx context.Context, cfg api.SourceConfig, existing api.
 // fetching a fresh Bearer per page so a long walk survives token expiry.
 func (c Connector) fetchAll(ctx context.Context, q url.Values, folder string) ([]api.RawContent, error) {
 	var out []api.RawContent
+	// Drop tally, logged at the end so an empty result is legible: did the API return
+	// nothing, or did the folder/active/empty filters drop everything it returned?
+	var received int
+	drops := map[string]int{}
 	for {
 		token, err := c.tokens.Token(ctx)
 		if err != nil {
@@ -200,14 +205,21 @@ func (c Connector) fetchAll(ctx context.Context, q url.Values, folder string) ([
 		if err != nil {
 			return nil, err
 		}
+		received += len(page.Data)
 		for _, m := range page.Data {
-			if rc, keep := m.toRawContent(folder); keep {
+			if rc, reason := m.toRawContent(folder); reason == "" {
 				out = append(out, rc)
+			} else {
+				drops[reason]++
 			}
 		}
 		// Stop at the last page; the empty-data guard prevents a spin if the API ever
 		// reports has_more with nothing to advance the page cursor past.
 		if !page.HasMore || len(page.Data) == 0 {
+			slog.Debug("readai: fetched query",
+				"folder", folder, "received", received, "kept", len(out),
+				"dropped_active", drops["active"], "dropped_folder", drops["folder"],
+				"dropped_empty", drops["empty"])
 			return out, nil
 		}
 		q.Set("cursor", page.Data[len(page.Data)-1].ID) // page cursor: after this meeting
@@ -304,20 +316,21 @@ type transcript struct {
 	Text string `json:"text"`
 }
 
-// toRawContent maps a meeting to its RawContent and reports whether to keep it. It
-// drops, in order: still-active meetings (partial transcript — and indexing one would
-// advance the date watermark past a meeting whose finished transcript would then never
-// be re-pulled); meetings outside the configured folder; and meetings with no
-// transcript text (nothing to ingest).
-func (m meeting) toRawContent(folder string) (api.RawContent, bool) {
+// toRawContent maps a meeting to its RawContent, returning an empty reason to KEEP it or
+// a short reason string to DROP it. It drops, in order: still-active meetings ("active" —
+// partial transcript, and indexing one would advance the date watermark past a meeting
+// whose finished transcript would then never be re-pulled); meetings outside the
+// configured folder ("folder"); and meetings with no transcript text ("empty"). The
+// reason feeds fetchAll's drop tally so an empty pull is diagnosable.
+func (m meeting) toRawContent(folder string) (api.RawContent, string) {
 	if m.EndTimeMS == nil {
-		return api.RawContent{}, false
+		return api.RawContent{}, "active"
 	}
 	if folder != "" && !slices.Contains(m.Folders, folder) {
-		return api.RawContent{}, false
+		return api.RawContent{}, "folder"
 	}
 	if m.Transcript == nil || m.Transcript.Text == "" {
-		return api.RawContent{}, false
+		return api.RawContent{}, "empty"
 	}
 	occurred := time.UnixMilli(m.StartTimeMS).UTC()
 	return api.RawContent{
@@ -328,5 +341,5 @@ func (m meeting) toRawContent(folder string) (api.RawContent, bool) {
 		Title:      m.Title,
 		OccurredAt: &occurred,
 		Metadata:   map[string]string{"platform": m.Platform},
-	}, true
+	}, ""
 }

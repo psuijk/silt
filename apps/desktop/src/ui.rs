@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
     let mut refresh = use_context::<Refresh>();
     let mut show_form = use_signal(|| false);
+    let mut prompt_copied = use_signal(|| false); // "Copy agent prompt" feedback
     let projects = use_resource(move || {
         let _ = refresh(); // re-fetch when a run finishes
         async move { api::projects().await }
@@ -18,7 +19,21 @@ pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
     rsx! {
         div { class: "list-head",
             div { class: "section-label", "projects" }
-            button { class: "btn-ghost", onclick: move |_| show_form.set(!show_form()), "+ New project" }
+            div { class: "list-head-actions",
+                // The agent prompt is identical for every project (it's the payload
+                // contract, not project config), so it lives here on the home screen — a
+                // one-time paste into your wiki agent, not a per-project action.
+                button {
+                    class: "btn-ghost",
+                    title: "Copy the prompt that teaches your wiki agent how to read silt payloads",
+                    onclick: move |_| {
+                        let _ = copy_to_clipboard(AGENT_PROMPT);
+                        prompt_copied.set(true);
+                    },
+                    if prompt_copied() { "Copied ✓" } else { "Copy agent prompt" }
+                }
+                button { class: "btn-ghost", onclick: move |_| show_form.set(!show_form()), "+ New project" }
+            }
         }
         if show_form() {
             NewProjectForm {
@@ -96,7 +111,10 @@ fn provider_label(p: &str) -> &str {
 fn open_url(u: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("/usr/bin/open").arg(u).spawn().map(|_| ())
+        std::process::Command::new("/usr/bin/open")
+            .arg(u)
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
@@ -107,7 +125,10 @@ fn open_url(u: &str) -> std::io::Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("/usr/bin/xdg-open").arg(u).spawn().map(|_| ())
+        std::process::Command::new("/usr/bin/xdg-open")
+            .arg(u)
+            .spawn()
+            .map(|_| ())
     }
 }
 
@@ -127,9 +148,18 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = text;
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "clipboard unsupported"))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "clipboard unsupported",
+        ))
     }
 }
+
+// AGENT_PROMPT is the block a user pastes into their wiki agent's prompt so it knows how
+// to consume a silt payload. It is the CONSUMER half of the payload contract and must
+// stay in lockstep with the manifest silt emits (internal/manifests/markdown.go) and the
+// matching block in README.md — if the payload format changes, update all three together.
+pub const AGENT_PROMPT: &str = "You maintain a wiki that is fed by \"silt\", an engine that syncs source documents into a\nper-project `raw/` tree and reports what changed.\n\nWhen you are handed a silt payload:\n- It is a MANIFEST OF POINTERS, not content. Each line names a file under `raw/` that is\n  new or changed since the last sync, with light provenance (title, date). Open the file\n  at that path to read it — the source text is never inlined in the payload.\n- Paths are vault-relative, e.g. `raw/transcripts/2026-07/standup.txt`.\n- The payload is a WORKLIST of what changed. A file's ABSENCE means \"unchanged, already\n  integrated\" — never \"deleted.\"\n- Your job: open each listed file and merge what's new into `wiki/`, following the vault's\n  CLAUDE.md.\n- Boundaries: silt owns `raw/` — never edit it. You own `wiki/`.";
 
 // ConnectResult is the outcome of polling a connect through to a terminal state.
 enum ConnectResult {
@@ -356,7 +386,9 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
     // pill and ✕ on the file row instead.)
     let mut folder_info: HashMap<String, (Option<String>, bool, Option<String>)> = HashMap::new();
     for s in &sources {
-        let e = folder_info.entry(s.dest.clone()).or_insert((None, false, None));
+        let e = folder_info
+            .entry(s.dest.clone())
+            .or_insert((None, false, None));
         if !is_single_doc(&s.kind) {
             e.0 = Some(s.kind.clone());
             e.2 = Some(s.key.clone());
@@ -450,7 +482,12 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
 
 // ConfirmModal is a reusable destructive-action confirmation overlay.
 #[component]
-fn ConfirmModal(message: String, confirm_label: String, on_confirm: EventHandler<()>, on_cancel: EventHandler<()>) -> Element {
+fn ConfirmModal(
+    message: String,
+    confirm_label: String,
+    on_confirm: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
     rsx! {
         div { class: "modal-overlay", onclick: move |_| on_cancel.call(()),
             div { class: "modal confirm-modal", onclick: move |e: Event<MouseData>| e.stop_propagation(),
@@ -473,12 +510,31 @@ fn PayloadModal(id: String, on_close: EventHandler<()>) -> Element {
         let pid = pid.clone();
         async move { api::payload(pid).await }
     });
+    let mut copied = use_signal(|| false);
     rsx! {
         div { class: "modal-overlay", onclick: move |_| on_close.call(()),
             div { class: "modal", onclick: move |e: Event<MouseData>| e.stop_propagation(),
                 div { class: "modal-head",
                     div { class: "modal-title", "payload — what the LLM would sync" }
-                    button { class: "modal-close", onclick: move |_| on_close.call(()), "✕" }
+                    div { class: "modal-head-actions",
+                        // Copy the manifest so it can be pasted straight to the wiki agent.
+                        // Enabled only once loaded to a non-empty payload.
+                        if let Some(Ok(text)) = &*payload.read_unchecked() {
+                            if !text.trim().is_empty() {
+                                button {
+                                    class: "btn-ghost",
+                                    onclick: move |_| {
+                                        if let Some(Ok(t)) = &*payload.read_unchecked() {
+                                            let _ = copy_to_clipboard(t);
+                                            copied.set(true);
+                                        }
+                                    },
+                                    if copied() { "Copied ✓" } else { "Copy" }
+                                }
+                            }
+                        }
+                        button { class: "modal-close", onclick: move |_| on_close.call(()), "✕" }
+                    }
                 }
                 match &*payload.read_unchecked() {
                     None => rsx! { p { class: "muted", "Loading…" } },
@@ -653,7 +709,11 @@ fn NewSourceForm(id: String, on_created: EventHandler<()>, on_cancel: EventHandl
     // none). connected = the provider keys the manager reports as connected.
     let conns = use_resource(|| async move { api::connections().await });
     let connected: Vec<String> = match &*conns.read_unchecked() {
-        Some(Ok(list)) => list.iter().filter(|c| c.connected).map(|c| c.provider.clone()).collect(),
+        Some(Ok(list)) => list
+            .iter()
+            .filter(|c| c.connected)
+            .map(|c| c.provider.clone())
+            .collect(),
         _ => Vec::new(),
     };
     let has_gdoc = connected.iter().any(|p| p == "gdoc");

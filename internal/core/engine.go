@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"time"
 
@@ -169,7 +170,12 @@ func (e *Engine) walk(ctx context.Context, r *run, f api.FolderConfig) {
 func (e *Engine) runSource(ctx context.Context, r *run, fctx folderCtx, src api.SourceConfig) {
 	r.sink.SourceStarted(src.Key)
 	sr := api.SourceReport{Key: src.Key}
+	log := slog.With("project", r.project, "source", src.Key, "type", src.Type)
+	log.Info("source: start")
 	defer func() {
+		log.Info("source: done",
+			"pulled", sr.Pulled, "written", sr.Written,
+			"transformed", sr.Transformed, "failed", sr.Failed, "errors", sr.Errors)
 		r.report.add(sr)
 		r.sink.SourceFinished(sr)
 	}()
@@ -227,6 +233,9 @@ func (e *Engine) runSource(ctx context.Context, r *run, fctx folderCtx, src api.
 			return
 		}
 		sr.Pulled += len(news)
+		log.Debug("source: pull window",
+			"window", windows, "cursor_before", before, "cursor_after", cursor.Get(),
+			"pulled", len(news))
 
 		if r.dryRun {
 			return // plan one window only: nothing written, cursor not advanced

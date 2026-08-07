@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,10 +27,10 @@ import (
 	"github.com/psuijk/silt/internal/connectors/readai"
 	"github.com/psuijk/silt/internal/core"
 	"github.com/psuijk/silt/internal/manifests"
-	"github.com/psuijk/silt/internal/transformers/docx"
 	"github.com/psuijk/silt/internal/oauth"
 	"github.com/psuijk/silt/internal/server"
 	"github.com/psuijk/silt/internal/store/sqlite"
+	"github.com/psuijk/silt/internal/transformers/docx"
 )
 
 func main() {
@@ -39,6 +40,13 @@ func main() {
 	vaultPath := flag.String("vault", "", "vault path for -import (the directory raw/ lives under); required with -import")
 	envPath := flag.String("env", ".env", "path to a .env file of KEY=VALUE secrets to load (local dev)")
 	flag.Parse()
+
+	// Structured logging to stderr — inherited by the desktop app's terminal in dev, so
+	// `cargo run` (or a standalone `make run`) surfaces the engine's run logs. SILT_LOG
+	// sets the level (debug|info|warn|error); default info. `debug` turns on the
+	// per-window / per-source detail that explains an empty run (e.g. how many items a
+	// connector fetched vs. dropped, and why).
+	setupLogging(os.Getenv("SILT_LOG"))
 
 	// Load secrets (client ids/secrets) from a gitignored .env so they don't have to be
 	// exported by hand each launch. Real environment variables still win.
@@ -230,6 +238,23 @@ func loadDotEnv(path string) {
 		}
 	}
 	log.Printf("silt: loaded %d var(s) from %s", n, path)
+}
+
+// setupLogging installs a stderr slog handler at the level named by SILT_LOG
+// (debug|info|warn|error, default info). Set SILT_LOG=debug in dev to see per-source
+// and per-window detail — what each connector fetched, kept, and dropped — which is how
+// you tell an empty run apart from a filtered-out one.
+func setupLogging(level string) {
+	lvl := slog.LevelInfo
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
 }
 
 // googleProvider describes the Google Docs OAuth connection for the manager (§10): a
