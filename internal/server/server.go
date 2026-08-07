@@ -90,6 +90,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
 	s.mux.HandleFunc("GET /events", s.handleEvents)
+	s.mux.HandleFunc("/mcp", s.handleMCP) // agent-facing MCP over streamable HTTP (0021); all methods, GET→405 inside
 }
 
 // Handler exposes the router for cmd/silt to serve (and for httptest).

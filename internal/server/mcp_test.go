@@ -1,0 +1,114 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// postMCP sends one JSON-RPC message to /mcp and returns the recorder.
+func postMCP(t *testing.T, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+// decodeRPC unmarshals a JSON-RPC response body.
+func decodeRPC(t *testing.T, rec *httptest.ResponseRecorder) jsonrpcResponse {
+	t.Helper()
+	var resp jsonrpcResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+	}
+	return resp
+}
+
+// initialize completes the handshake: it echoes the client's protocol version, declares
+// the tools capability, and identifies the server as silt.
+func TestMCPInitialize(t *testing.T) {
+	rec := postMCP(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	resp := decodeRPC(t, rec)
+	if resp.Error != nil {
+		t.Fatalf("unexpected error: %+v", resp.Error)
+	}
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("result is not an object: %T", resp.Result)
+	}
+	if res["protocolVersion"] != "2025-06-18" {
+		t.Fatalf("protocolVersion = %v, want echoed 2025-06-18", res["protocolVersion"])
+	}
+	caps, _ := res["capabilities"].(map[string]any)
+	if _, hasTools := caps["tools"]; !hasTools {
+		t.Fatalf("capabilities missing tools: %v", res["capabilities"])
+	}
+	info, _ := res["serverInfo"].(map[string]any)
+	if info["name"] != mcpServerName {
+		t.Fatalf("serverInfo.name = %v, want %q", info["name"], mcpServerName)
+	}
+}
+
+// With no protocolVersion from the client, initialize advertises our default.
+func TestMCPInitializeDefaultsVersion(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	res, _ := resp.Result.(map[string]any)
+	if res["protocolVersion"] != mcpProtocolVersion {
+		t.Fatalf("protocolVersion = %v, want default %q", res["protocolVersion"], mcpProtocolVersion)
+	}
+}
+
+// tools/list is valid before any tools exist: it returns an empty list, not an error.
+func TestMCPToolsListEmpty(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	if resp.Error != nil {
+		t.Fatalf("unexpected error: %+v", resp.Error)
+	}
+	res, _ := resp.Result.(map[string]any)
+	tools, ok := res["tools"].([]any)
+	if !ok || len(tools) != 0 {
+		t.Fatalf("tools = %v, want empty slice", res["tools"])
+	}
+}
+
+// A notification (no id) is acknowledged with 202 and no JSON-RPC body.
+func TestMCPNotificationHasNoBody(t *testing.T) {
+	rec := postMCP(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status %d, want 202", rec.Code)
+	}
+	if body := strings.TrimSpace(rec.Body.String()); body != "" {
+		t.Fatalf("notification body = %q, want empty", body)
+	}
+}
+
+// GET is 405 — we expose no server-initiated stream.
+func TestMCPGetNotAllowed(t *testing.T) {
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status %d, want 405", rec.Code)
+	}
+}
+
+// An unknown method returns JSON-RPC method-not-found (-32601) with the id echoed.
+func TestMCPUnknownMethod(t *testing.T) {
+	rec := postMCP(t, `{"jsonrpc":"2.0","id":9,"method":"does/not/exist"}`)
+	resp := decodeRPC(t, rec)
+	if resp.Error == nil || resp.Error.Code != rpcMethodNotFound {
+		t.Fatalf("error = %+v, want code %d", resp.Error, rpcMethodNotFound)
+	}
+	if string(resp.ID) != "9" {
+		t.Fatalf("id = %s, want 9 echoed", resp.ID)
+	}
+}
