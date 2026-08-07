@@ -60,6 +60,7 @@ html, body {
 
 .list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .list-head .section-label { margin-bottom: 0; }
+.list-head-actions { display: flex; align-items: center; gap: 8px; }
 .list { display: flex; flex-direction: column; gap: 8px; }
 
 /* project card — single row (Update button vertically centered); name + last-updated
@@ -211,6 +212,7 @@ select.input {
 .modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; padding: 40px; z-index: 50; }
 .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; width: 100%; max-width: 720px; max-height: 80vh; display: flex; flex-direction: column; overflow: hidden; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.modal-head-actions { display: flex; align-items: center; gap: 8px; }
 .modal-title { font-weight: 650; font-size: 14px; }
 .modal-close { background: none; border: none; color: var(--muted); font-size: 15px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
 .modal-close:hover { color: var(--text); background: var(--bg); }

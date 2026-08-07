@@ -147,7 +147,9 @@ fn wait_ready(timeout: Duration) {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    eprintln!("silt-desktop: engine not ready after {timeout:?} — the UI may show a connection error");
+    eprintln!(
+        "silt-desktop: engine not ready after {timeout:?} — the UI may show a connection error"
+    );
 }
 
 // Route is the app's top-level view. State-based nav (a URL router can come later).

@@ -32,6 +32,28 @@ silt only ever touches `raw/` and reports what changed — it never writes the w
 That change report carries its own read instructions, so there's nothing to paste into
 the model.
 
+## Wiring your wiki agent
+
+silt hands its change report to a *separate* agent — the one that writes your wiki. Paste
+the block below into that agent's prompt once so it knows how to read a silt payload. (The
+app's home screen has a **Copy agent prompt** button for exactly this.)
+
+```text
+You maintain a wiki that is fed by "silt", an engine that syncs source documents into a
+per-project `raw/` tree and reports what changed.
+
+When you are handed a silt payload:
+- It is a MANIFEST OF POINTERS, not content. Each line names a file under `raw/` that is
+  new or changed since the last sync, with light provenance (title, date). Open the file
+  at that path to read it — the source text is never inlined in the payload.
+- Paths are vault-relative, e.g. `raw/transcripts/2026-07/standup.txt`.
+- The payload is a WORKLIST of what changed. A file's ABSENCE means "unchanged, already
+  integrated" — never "deleted."
+- Your job: open each listed file and merge what's new into `wiki/`, following the vault's
+  CLAUDE.md.
+- Boundaries: silt owns `raw/` — never edit it. You own `wiki/`.
+```
+
 ## Setup
 
 Needs Go 1.26+ and Rust, on macOS.
