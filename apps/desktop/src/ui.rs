@@ -11,6 +11,7 @@ pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
     let mut refresh = use_context::<Refresh>();
     let mut show_form = use_signal(|| false);
     let mut prompt_copied = use_signal(|| false); // "Copy agent prompt" feedback
+    let mut mcp_copied = use_signal(|| false); // "Copy MCP config" feedback
     let projects = use_resource(move || {
         let _ = refresh(); // re-fetch when a run finishes
         async move { api::projects().await }
@@ -20,12 +21,23 @@ pub fn ProjectsList(on_select: EventHandler<String>) -> Element {
         div { class: "list-head",
             div { class: "section-label", "projects" }
             div { class: "list-head-actions",
-                // The agent prompt is identical for every project (it's the payload
-                // contract, not project config), so it lives here on the home screen — a
-                // one-time paste into your wiki agent, not a per-project action.
+                // The MCP config + agent prompt are the same for every project (silt's
+                // agent-facing contract, not project config), so they're one-time,
+                // home-screen actions — not per-project. The .mcp.json snippet points a
+                // client (e.g. Claude Code) at silt's server; the prompt teaches the
+                // workflow. Each vault's silt.md supplies the per-project id.
                 button {
                     class: "btn-ghost",
-                    title: "Copy the prompt that teaches your wiki agent how to read silt payloads",
+                    title: "Copy the .mcp.json snippet that connects your agent to silt's MCP server",
+                    onclick: move |_| {
+                        let _ = copy_to_clipboard(MCP_CONFIG);
+                        mcp_copied.set(true);
+                    },
+                    if mcp_copied() { "Copied ✓" } else { "Copy MCP config" }
+                }
+                button {
+                    class: "btn-ghost",
+                    title: "Copy the prompt that teaches your wiki agent how to work with silt",
                     onclick: move |_| {
                         let _ = copy_to_clipboard(AGENT_PROMPT);
                         prompt_copied.set(true);
@@ -156,10 +168,20 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
 }
 
 // AGENT_PROMPT is the block a user pastes into their wiki agent's prompt so it knows how
-// to consume a silt payload. It is the CONSUMER half of the payload contract and must
-// stay in lockstep with the manifest silt emits (internal/manifests/markdown.go) and the
-// matching block in README.md — if the payload format changes, update all three together.
-pub const AGENT_PROMPT: &str = "You maintain a wiki that is fed by \"silt\", an engine that syncs source documents into a\nper-project `raw/` tree and reports what changed.\n\nWhen you are handed a silt payload:\n- It is a MANIFEST OF POINTERS, not content. Each line names a file under `raw/` that is\n  new or changed since the last sync, with light provenance (title, date). Open the file\n  at that path to read it — the source text is never inlined in the payload.\n- Paths are vault-relative, e.g. `raw/transcripts/2026-07/standup.txt`.\n- The payload is a WORKLIST of what changed. A file's ABSENCE means \"unchanged, already\n  integrated\" — never \"deleted.\"\n- Your job: open each listed file and merge what's new into `wiki/`, following the vault's\n  CLAUDE.md.\n- Boundaries: silt owns `raw/` — never edit it. You own `wiki/`.";
+// to work with silt through its MCP tools. Keep it in lockstep with the tool names in
+// internal/server/mcp.go and the matching block in README.md.
+pub const AGENT_PROMPT: &str = "You maintain a wiki with the help of \"silt\", which keeps a project's raw source material\ncurrent and tracks what has changed since you last ingested it.\n\nsilt exposes these MCP tools — call them with the project id from the vault's silt.md:\n- silt_status(project): cheap check — how many `raw/` files are pending (new/changed since\n  your last ingestion) and the latest source date. Call it when you start working here.\n- silt_get_payload(project): the list of those pending files plus an ingestion \"mark\". The\n  list is POINTERS, not content — open each path and read the file yourself.\n- silt_ack_ingested(project, mark): call AFTER merging, passing the mark from the payload.\n  This is what stops those items from reappearing next time.\n- silt_update(project): pull fresh source material into `raw/` now (does not ingest).\n\nWorkflow: when you start, call silt_status. If the sources look stale you may silt_update\nfirst. To ingest: silt_get_payload → open each listed file → merge what's new into `wiki/`\n→ silt_ack_ingested with the mark. A file's ABSENCE from a payload means \"already\nintegrated\", never \"deleted\".\n\nBoundaries: silt owns `raw/` — never edit it. You write `wiki/`.";
+
+// MCP_CONFIG is the .mcp.json snippet that points an MCP client (e.g. Claude Code) at
+// silt's local server. Kept in lockstep with the /mcp mount and the engine's listen addr.
+pub const MCP_CONFIG: &str = r#"{
+  "mcpServers": {
+    "silt": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp"
+    }
+  }
+}"#;
 
 // ConnectResult is the outcome of polling a connect through to a terminal state.
 enum ConnectResult {

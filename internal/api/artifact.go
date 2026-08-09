@@ -66,4 +66,16 @@ type ArtifactRef struct {
 	Title      string     // optional
 	OccurredAt *time.Time // optional
 	FetchedAt  time.Time
+	Seq        Seq // monotonic write sequence (0011); the max Seq across a delta is its ack mark (0021)
+}
+
+// PendingStatus summarizes a project's un-ingested delta for the agent surface
+// (0011/0021): how many artifacts are newer than the ingestion watermark, the Mark to
+// ack them with (the max Seq in the delta; 0 = nothing pending), and the newest source
+// date among them (so an agent can weigh "payload as of X" against today). It is the
+// cheap check an agent makes on interaction before deciding whether to ingest.
+type PendingStatus struct {
+	Pending        int        // count of artifacts newer than the watermark
+	Mark           Seq        // max Seq in the delta — the token passed back to Ack (0 if none pending)
+	LatestOccurred *time.Time // newest OccurredAt (else FetchedAt) among pending; nil if none
 }

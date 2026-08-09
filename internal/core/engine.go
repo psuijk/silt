@@ -90,41 +90,102 @@ func (e *Engine) Run(ctx context.Context, project string, sources []string, dryR
 	return report, nil
 }
 
-// Payload composes a project's manifest ON DEMAND (0011) — it is a query result, not
-// a per-run artifact, so nothing accumulates. It loads the project's output config
-// (writer + window), reads the matching index rows (ArtifactRef pointers, never
-// content), rewrites their paths vault-relative (the writer's input contract), and
-// renders via the configured ManifestWriter. Read-only; safe to call any time.
+// Payload composes a project's manifest ON DEMAND (0011) — a query result, not a
+// per-run artifact, so nothing accumulates. Read-only; safe to call any time. The UI
+// uses the project's configured window; the agent surface uses PendingPayload.
 func (e *Engine) Payload(project string) (string, error) {
+	text, _, err := e.composePayload(project, "") // "" = honor the project's configured window
+	return text, err
+}
+
+// PendingPayload composes the agent-facing payload (0021): the delta since the last
+// ingestion, plus its ingestion mark (max Seq among the refs; 0 if none). It forces the
+// since_last_ingestion window so the mark the agent acks back describes exactly the set
+// it was shown, regardless of the project's configured window.
+func (e *Engine) PendingPayload(project string) (string, api.Seq, error) {
+	return e.composePayload(project, api.WindowSinceLastIngestion)
+}
+
+// composePayload reads the index rows for a window, rewrites their paths vault-relative
+// (the writer's input contract), and renders them via the configured ManifestWriter —
+// returning the text plus the ingestion mark (max Seq among the refs). window overrides
+// which slice to render; "" honors the project's configured Output.Window. The effective
+// window drives BOTH the query and the OutputConfig handed to the writer, so the
+// manifest's "how to read me" wording always matches the rows it lists.
+func (e *Engine) composePayload(project string, window api.Window) (string, api.Seq, error) {
 	cfg, err := e.store.LoadConfig(project)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	proj, err := e.store.Project(project) // vault path → make artifact paths relative to it
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	refs, err := e.store.ArtifactsForWindow(project, cfg.Output.Window)
+	out := cfg.Output
+	if window != "" {
+		out.Window = window
+	}
+	refs, err := e.store.ArtifactsForWindow(project, out.Window)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	// Index paths are absolute (under vault/raw/); the manifest points at vault-relative
-	// paths ("raw/…"). Best-effort: an unrelatable path is left as-is rather than failing.
+	// Rewrite absolute index paths to vault-relative ("raw/…"), tracking the max Seq in
+	// the same pass — that's the ingestion mark. An unrelatable path is left as-is.
+	var mark api.Seq
 	for i := range refs {
+		if refs[i].Seq > mark {
+			mark = refs[i].Seq
+		}
 		if rel, err := filepath.Rel(proj.VaultPath, refs[i].Path); err == nil {
 			refs[i].Path = filepath.ToSlash(rel)
 		}
 	}
 
-	format := cfg.Output.Format
+	format := out.Format
 	if format == "" {
 		format = "markdown_manifest" // default writer when a project omits output.format
 	}
-	w, ok := e.manifests.Get(format)
+	writer, ok := e.manifests.Get(format)
 	if !ok {
-		return "", fmt.Errorf("no manifest writer registered for %q", format)
+		return "", 0, fmt.Errorf("no manifest writer registered for %q", format)
 	}
-	return w.Render(refs, cfg.Output)
+	text, err := writer.Render(refs, out)
+	return text, mark, err
+}
+
+// PendingStatus reports a project's un-ingested delta (0021): the count, the ack Mark
+// (max Seq in the delta), and the newest source date among pending items. It is the
+// cheap "should I ingest?" check the agent surface exposes as silt_status — it composes
+// no payload text, just reads the delta refs. Nothing pending → zero-value status.
+func (e *Engine) PendingStatus(project string) (api.PendingStatus, error) {
+	refs, err := e.store.ArtifactsForWindow(project, api.WindowSinceLastIngestion)
+	if err != nil {
+		return api.PendingStatus{}, err
+	}
+	st := api.PendingStatus{Pending: len(refs)}
+	for i := range refs {
+		if refs[i].Seq > st.Mark {
+			st.Mark = refs[i].Seq
+		}
+		when := refs[i].FetchedAt
+		if refs[i].OccurredAt != nil {
+			when = *refs[i].OccurredAt
+		}
+		if st.LatestOccurred == nil || when.After(*st.LatestOccurred) {
+			w := when
+			st.LatestOccurred = &w
+		}
+	}
+	return st, nil
+}
+
+// Ack advances a project's ingestion watermark to mark (0011/0021) — the ONLY operation
+// that does; a run never advances it. The mark is the value the consumer read from its
+// payload (max Seq in that delta), so silt marks exactly what the agent saw, not
+// whatever is pending now. Idempotent: AdvanceIngested takes MAX, so a stale or repeated
+// mark is a no-op and never moves the watermark backward.
+func (e *Engine) Ack(project string, mark api.Seq) error {
+	return e.store.AdvanceIngested(project, mark)
 }
 
 // run is the per-pass state threaded through the folder walk, so the walk and the
