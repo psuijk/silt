@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+
+	"github.com/psuijk/silt/internal/api"
 )
 
 const (
@@ -204,13 +206,13 @@ func (s *Server) mcpTools() []mcpTool {
 				"project": project,
 				"mark":    intProp("the ingestion mark returned by silt_get_payload"),
 			}, "project", "mark"),
-			handler: nil, // wired in 3.3
+			handler: s.toolAck,
 		},
 		{
 			name:        "silt_update",
 			description: "Run a silt ingestion for a project now: pull new/changed source material into raw/. Does NOT mark anything ingested. Call silt_get_payload afterward to see what changed.",
 			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
-			handler:     nil, // wired in 3.3
+			handler:     s.toolUpdate,
 		},
 	}
 }
@@ -308,6 +310,47 @@ func (s *Server) toolGetPayload(args json.RawMessage) (mcpToolResult, *jsonrpcEr
 		"ingestion mark: %d\n(after merging every file listed below into the wiki, call silt_ack_ingested with project=%q and mark=%d)\n\n",
 		mark, project, mark)
 	return textResult(header + text), nil
+}
+
+// toolAck is silt_ack_ingested: advance the project's watermark to mark (0011/0021) —
+// the only op that marks a payload consumed. mark must be positive (seqs start at 1; a
+// 0/absent mark means "nothing to ack" and is a client mistake). Idempotent downstream.
+func (s *Server) toolAck(args json.RawMessage) (mcpToolResult, *jsonrpcError) {
+	var a struct {
+		Project string  `json:"project"`
+		Mark    api.Seq `json:"mark"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil || a.Project == "" || a.Mark < 1 {
+		return mcpToolResult{}, &jsonrpcError{Code: rpcInvalidParams, Message: "silt_ack_ingested requires project and a positive mark"}
+	}
+	if err := s.engine.Ack(a.Project, a.Mark); err != nil {
+		return errorResult("silt_ack_ingested: " + err.Error()), nil
+	}
+	return textResult(fmt.Sprintf("acked project %q up to mark %d", a.Project, a.Mark)), nil
+}
+
+// toolUpdate is silt_update: run one ingestion pass now (synchronously — the agent waits
+// for the report). It NEVER advances the watermark (only ack does, 0021); the model
+// calls silt_get_payload afterward to see what changed. Uses a NopSink — there's no live
+// progress consumer on the MCP path.
+func (s *Server) toolUpdate(args json.RawMessage) (mcpToolResult, *jsonrpcError) {
+	project, rpcErr := projectArg(args)
+	if rpcErr != nil {
+		return mcpToolResult{}, rpcErr
+	}
+	report, err := s.engine.Run(s.ctx, project, nil, false, api.NopSink{})
+	if err != nil {
+		return errorResult("silt_update: " + err.Error()), nil
+	}
+	sources := make([]map[string]any, 0, len(report.Sources))
+	for _, sr := range report.Sources {
+		sources = append(sources, map[string]any{
+			"key": sr.Key, "pulled": sr.Pulled, "written": sr.Written,
+			"failed": sr.Failed, "errors": sr.Errors,
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"project": project, "sources": sources})
+	return textResult(string(b)), nil
 }
 
 // writeRPCError writes a JSON-RPC error response. HTTP stays 200 — the transport

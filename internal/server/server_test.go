@@ -29,6 +29,9 @@ type fakeEngine struct {
 	pendingText   string            // returned by PendingPayload (text)
 	pendingMark   api.Seq           // returned by PendingPayload (mark)
 	pendingErr    error             // if set, PendingStatus/PendingPayload return it
+
+	ackedProject string  // last Ack project
+	ackedMark    api.Seq // last Ack mark
 }
 
 func (e *fakeEngine) PendingStatus(string) (api.PendingStatus, error) {
@@ -37,6 +40,11 @@ func (e *fakeEngine) PendingStatus(string) (api.PendingStatus, error) {
 
 func (e *fakeEngine) PendingPayload(string) (string, api.Seq, error) {
 	return e.pendingText, e.pendingMark, e.pendingErr
+}
+
+func (e *fakeEngine) Ack(project string, mark api.Seq) error {
+	e.ackedProject, e.ackedMark = project, mark
+	return nil
 }
 
 // Payload echoes the project id (or the configured error) so the handler test can

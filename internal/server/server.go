@@ -26,6 +26,7 @@ type engine interface {
 	Payload(project string) (string, error)
 	PendingStatus(project string) (api.PendingStatus, error) // MCP silt_status
 	PendingPayload(project string) (string, api.Seq, error)  // MCP silt_get_payload (text + ack mark)
+	Ack(project string, mark api.Seq) error                  // MCP silt_ack_ingested
 }
 
 // projectStore is the slice of the Store the server needs: list the registry
@@ -33,14 +34,14 @@ type engine interface {
 type projectStore interface {
 	ListProjects() ([]api.Project, error)
 	LoadConfig(project string) (api.ProjectConfig, error)
-	Project(id string) (api.Project, error)                                // vault path (for relative artifact paths)
+	Project(id string) (api.Project, error) // vault path (for relative artifact paths)
 	ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error)
-	LastRun(project string) (time.Time, bool, error)                       // "last updated"
-	LastRunReport(project string) (api.RunReport, bool, error)             // last run's per-source outcomes
-	RegisterProject(p api.Project) error                                   // config-write (create project)
-	SaveConfig(project string, cfg api.ProjectConfig) error                // config-write (add source)
-	DeleteProject(id string) error                                         // remove a project + its data
-	DeleteSourceData(project, sourceKey string) error                      // remove a source's index + cursor
+	LastRun(project string) (time.Time, bool, error)           // "last updated"
+	LastRunReport(project string) (api.RunReport, bool, error) // last run's per-source outcomes
+	RegisterProject(p api.Project) error                       // config-write (create project)
+	SaveConfig(project string, cfg api.ProjectConfig) error    // config-write (add source)
+	DeleteProject(id string) error                             // remove a project + its data
+	DeleteSourceData(project, sourceKey string) error          // remove a source's index + cursor
 }
 
 // connections is the slice of the OAuth connection manager the server needs: list each
@@ -77,20 +78,20 @@ func New(ctx context.Context, e engine, store projectStore, conns connections) *
 }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /projects", s.handleListProjects)     // registry list (UI)
-	s.mux.HandleFunc("POST /projects", s.handleCreateProject)   // config-write: create a project
-	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject) // one project + its sources
-	s.mux.HandleFunc("DELETE /projects/{project}", s.handleDeleteProject) // remove a project + its data
-	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts) // indexed docs
-	s.mux.HandleFunc("GET /projects/{project}/lastrun", s.handleLastRun)        // last run's per-source outcomes
-	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)     // config-write: add a source
+	s.mux.HandleFunc("GET /projects", s.handleListProjects)                            // registry list (UI)
+	s.mux.HandleFunc("POST /projects", s.handleCreateProject)                          // config-write: create a project
+	s.mux.HandleFunc("GET /projects/{project}", s.handleGetProject)                    // one project + its sources
+	s.mux.HandleFunc("DELETE /projects/{project}", s.handleDeleteProject)              // remove a project + its data
+	s.mux.HandleFunc("GET /projects/{project}/artifacts", s.handleGetArtifacts)        // indexed docs
+	s.mux.HandleFunc("GET /projects/{project}/lastrun", s.handleLastRun)               // last run's per-source outcomes
+	s.mux.HandleFunc("POST /projects/{project}/sources", s.handleAddSource)            // config-write: add a source
 	s.mux.HandleFunc("DELETE /projects/{project}/sources/{key}", s.handleDeleteSource) // remove a source
-	s.mux.HandleFunc("GET /connections", s.handleListConnections) // integration auth state
-	s.mux.HandleFunc("POST /connect/{provider}", s.handleConnect) // run a provider's OAuth connect
-	s.mux.HandleFunc("DELETE /connect/{provider}", s.handleDisconnect) // clear a provider's connection
-	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)  // one project
-	s.mux.HandleFunc("POST /update", s.handleUpdateAll)         // all projects (omit id)
-	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload) // on-demand manifest
+	s.mux.HandleFunc("GET /connections", s.handleListConnections)                      // integration auth state
+	s.mux.HandleFunc("POST /connect/{provider}", s.handleConnect)                      // run a provider's OAuth connect
+	s.mux.HandleFunc("DELETE /connect/{provider}", s.handleDisconnect)                 // clear a provider's connection
+	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)                         // one project
+	s.mux.HandleFunc("POST /update", s.handleUpdateAll)                                // all projects (omit id)
+	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload)                        // on-demand manifest
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 	s.mux.HandleFunc("/mcp", s.handleMCP) // agent-facing MCP over streamable HTTP (0021); all methods, GET→405 inside
 }

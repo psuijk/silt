@@ -122,15 +122,40 @@ func TestMCPToolsListAdvertisesTools(t *testing.T) {
 	}
 }
 
-// A declared-but-unwired tool (silt_update / silt_ack_ingested, wired in 3.3) returns an
-// isError result rather than a protocol error, keeping the surface coherent meanwhile.
-func TestMCPToolsCallStubIsError(t *testing.T) {
-	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_update","arguments":{"project":"p"}}}`))
-	if resp.Error != nil {
-		t.Fatalf("unexpected protocol error: %+v", resp.Error)
+// silt_ack_ingested advances the project's watermark to the given mark.
+func TestMCPToolAck(t *testing.T) {
+	eng := &fakeEngine{}
+	s := New(context.Background(), eng, fakeProjects{}, &fakeConns{})
+	resp := decodeRPC(t, postMCPTo(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_ack_ingested","arguments":{"project":"axiom","mark":7}}}`))
+	if _, isErr := toolText(t, resp); isErr {
+		t.Fatalf("unexpected tool error: %+v", resp.Result)
 	}
-	if _, isErr := toolText(t, resp); !isErr {
-		t.Fatalf("want isError result for unwired tool; resp=%+v", resp.Result)
+	if eng.ackedProject != "axiom" || eng.ackedMark != 7 {
+		t.Fatalf("ack got %q/%d, want axiom/7", eng.ackedProject, eng.ackedMark)
+	}
+}
+
+// A missing or non-positive mark is invalid params (a real ack mark is always ≥ 1).
+func TestMCPToolAckRequiresPositiveMark(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_ack_ingested","arguments":{"project":"axiom"}}}`))
+	if resp.Error == nil || resp.Error.Code != rpcInvalidParams {
+		t.Fatalf("error = %+v, want code %d", resp.Error, rpcInvalidParams)
+	}
+}
+
+// silt_update runs one ingestion pass for the project (synchronously) and does not ack.
+func TestMCPToolUpdate(t *testing.T) {
+	eng := &fakeEngine{}
+	s := New(context.Background(), eng, fakeProjects{}, &fakeConns{})
+	resp := decodeRPC(t, postMCPTo(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_update","arguments":{"project":"axiom"}}}`))
+	if _, isErr := toolText(t, resp); isErr {
+		t.Fatalf("unexpected tool error: %+v", resp.Result)
+	}
+	if calls := eng.projectCalls(); len(calls) != 1 || calls[0] != "axiom" {
+		t.Fatalf("update ran %v, want [axiom]", calls)
+	}
+	if eng.ackedMark != 0 {
+		t.Fatalf("update advanced the watermark to %d — it must never ack", eng.ackedMark)
 	}
 }
 
