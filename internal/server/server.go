@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -322,7 +323,36 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "create project: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Drop a silt.md at the vault root so an agent working in the vault can learn its
+	// project id (0011/0021's identity leg) — the app's stand-in for `silt init`.
+	// Non-fatal: the project is already registered and usable; a marker-write failure is
+	// logged, not surfaced as a failed creation.
+	if err := writeSiltMarker(req.VaultPath, req.ID); err != nil {
+		slog.Warn("create project: write silt.md", "project", req.ID, "err", err)
+	}
 	w.WriteHeader(http.StatusCreated)
+}
+
+// siltMarkerTemplate is the vault-root silt.md: the project's identity for an agent, plus
+// a one-line pointer to the tool workflow. %s is the project id.
+const siltMarkerTemplate = `# silt
+
+This vault is managed by **silt** — it keeps ` + "`raw/`" + ` current from your connected
+sources and reports what changed for your agent to merge into ` + "`wiki/`" + `.
+
+- **project id:** ` + "`%s`" + `
+
+Your agent works with silt through the ` + "`silt_*`" + ` MCP tools (wired via ` + "`.mcp.json`" + `);
+pass the project id above as their ` + "`project`" + ` argument. On interaction call
+` + "`silt_status`" + `; to ingest, ` + "`silt_get_payload`" + ` → merge into ` + "`wiki/`" + ` → ` + "`silt_ack_ingested`" + `.
+`
+
+// writeSiltMarker writes silt.md at the vault root recording the project id — the
+// vault-local identity an agent reads to know which project to name in silt_* calls. It
+// overwrites any existing marker (the store's id is the source of truth).
+func writeSiltMarker(vaultPath, id string) error {
+	content := fmt.Sprintf(siltMarkerTemplate, id)
+	return os.WriteFile(filepath.Join(vaultPath, "silt.md"), []byte(content), 0o644)
 }
 
 // handleGetProject returns one project's id + its flattened source list (GET

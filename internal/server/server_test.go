@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -346,6 +348,15 @@ func TestHandleCreateProject(t *testing.T) {
 
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+	// Creating a project drops a silt.md at the vault root carrying the project id, so an
+	// agent working in the vault can learn which project to name in silt_* calls.
+	marker, err := os.ReadFile(filepath.Join(vault, "silt.md"))
+	if err != nil {
+		t.Fatalf("silt.md not written: %v", err)
+	}
+	if !strings.Contains(string(marker), "newproj") {
+		t.Fatalf("silt.md missing project id; got:\n%s", marker)
 	}
 }
 
