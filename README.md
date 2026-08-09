@@ -34,25 +34,45 @@ the model.
 
 ## Wiring your wiki agent
 
-silt hands its change report to a *separate* agent — the one that writes your wiki. Paste
-the block below into that agent's prompt once so it knows how to read a silt payload. (The
-app's home screen has a **Copy agent prompt** button for exactly this.)
+The wiki is written by a *separate* agent (e.g. Claude Code). It talks to silt over MCP,
+so it can check what changed, pull the delta, and mark it ingested itself — no manual
+copy-paste. Two one-time steps (the app's home screen has a **Copy** button for each):
+
+**1. Connect the agent to silt's MCP server** — add this to the vault's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "silt": { "type": "http", "url": "http://localhost:8080/mcp" }
+  }
+}
+```
+
+**2. Teach it the workflow** — paste this into the agent's prompt:
 
 ```text
-You maintain a wiki that is fed by "silt", an engine that syncs source documents into a
-per-project `raw/` tree and reports what changed.
+You maintain a wiki with the help of "silt", which keeps a project's raw source material
+current and tracks what has changed since you last ingested it.
 
-When you are handed a silt payload:
-- It is a MANIFEST OF POINTERS, not content. Each line names a file under `raw/` that is
-  new or changed since the last sync, with light provenance (title, date). Open the file
-  at that path to read it — the source text is never inlined in the payload.
-- Paths are vault-relative, e.g. `raw/transcripts/2026-07/standup.txt`.
-- The payload is a WORKLIST of what changed. A file's ABSENCE means "unchanged, already
-  integrated" — never "deleted."
-- Your job: open each listed file and merge what's new into `wiki/`, following the vault's
-  CLAUDE.md.
-- Boundaries: silt owns `raw/` — never edit it. You own `wiki/`.
+silt exposes these MCP tools — call them with the project id from the vault's silt.md:
+- silt_status(project): cheap check — how many `raw/` files are pending (new/changed since
+  your last ingestion) and the latest source date. Call it when you start working here.
+- silt_get_payload(project): the list of those pending files plus an ingestion "mark". The
+  list is POINTERS, not content — open each path and read the file yourself.
+- silt_ack_ingested(project, mark): call AFTER merging, passing the mark from the payload.
+  This is what stops those items from reappearing next time.
+- silt_update(project): pull fresh source material into `raw/` now (does not ingest).
+
+Workflow: when you start, call silt_status. If the sources look stale you may silt_update
+first. To ingest: silt_get_payload → open each listed file → merge what's new into `wiki/`
+→ silt_ack_ingested with the mark. A file's ABSENCE from a payload means "already
+integrated", never "deleted".
+
+Boundaries: silt owns `raw/` — never edit it. You write `wiki/`.
 ```
+
+silt writes each vault's project id into its `silt.md`, so the agent knows which `project`
+to name in those calls.
 
 ## Setup
 
