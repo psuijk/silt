@@ -57,8 +57,8 @@ func (s *Store) PutRawArtifact(a api.RawArtifact) error {
 	return tx.Commit()
 }
 
-// ArtifactsForWindow returns pointer refs for the window (§4.4). Latest-only means
-// "latest" and "all" are the same set (one row per item); "" defaults to the delta.
+// ArtifactsForWindow returns pointer refs for the window (§4.4). "" defaults to the
+// delta; latest is every current row (raw/ is latest-only, one row per item — 0015).
 func (s *Store) ArtifactsForWindow(project string, w api.Window) ([]api.ArtifactRef, error) {
 	q := `SELECT source_key, source_type, payload_path, title, occurred_at, fetched_at, seq
 	      FROM raw_artifact WHERE project=?`
@@ -68,7 +68,7 @@ func (s *Store) ArtifactsForWindow(project string, w api.Window) ([]api.Artifact
 	case api.WindowSinceLastIngestion, "":
 		q += ` AND seq > COALESCE((SELECT seq FROM ingest_watermark WHERE project=?), 0)`
 		args = append(args, project)
-	case api.WindowLatest, api.WindowAll:
+	case api.WindowLatest:
 		// no extra filter — latest-only keeps one (current) row per item (0015)
 	default:
 		return nil, fmt.Errorf("store: ArtifactsForWindow: unknown window %q", w)

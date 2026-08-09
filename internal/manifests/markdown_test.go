@@ -73,7 +73,6 @@ func TestRenderWindowHeadings(t *testing.T) {
 	ref := []api.ArtifactRef{{Path: "raw/x.md", FetchedAt: fetched}}
 	cases := map[api.Window]string{
 		api.WindowLatest:             "Current index",
-		api.WindowAll:                "Full index",
 		api.WindowSinceLastIngestion: "since last ingestion",
 	}
 	for w, want := range cases {

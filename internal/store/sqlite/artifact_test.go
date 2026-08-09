@@ -25,7 +25,7 @@ func TestPutAndArtifactsForWindow(t *testing.T) {
 	if err := s.PutRawArtifact(art("p", "gdocs", "B", "h2", "references/b.md", "Doc B")); err != nil {
 		t.Fatal(err)
 	}
-	refs, err := s.ArtifactsForWindow("p", api.WindowAll)
+	refs, err := s.ArtifactsForWindow("p", api.WindowLatest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestPutUpsertLatestOnly(t *testing.T) {
 	if err := s.PutRawArtifact(art("p", "gdocs", "A", "h2", "references/a.md", "New")); err != nil {
 		t.Fatal(err)
 	}
-	refs, _ := s.ArtifactsForWindow("p", api.WindowAll)
+	refs, _ := s.ArtifactsForWindow("p", api.WindowLatest)
 	if len(refs) != 1 {
 		t.Fatalf("latest-only: want 1 row, got %d", len(refs))
 	}

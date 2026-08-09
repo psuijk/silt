@@ -65,8 +65,6 @@ func preamble(w api.Window, n int) string {
 	switch w {
 	case api.WindowLatest:
 		count = fmt.Sprintf("Current index — latest of each source (%d):", n)
-	case api.WindowAll:
-		count = fmt.Sprintf("Full index — all revisions (%d):", n)
 	default: // since_last_ingestion (or unset)
 		count = fmt.Sprintf("New or changed since last ingestion (%d):", n)
 	}
