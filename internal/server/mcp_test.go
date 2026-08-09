@@ -7,16 +7,42 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/psuijk/silt/internal/api"
 )
 
-// postMCP sends one JSON-RPC message to /mcp and returns the recorder.
-func postMCP(t *testing.T, body string) *httptest.ResponseRecorder {
+// postMCPTo sends one JSON-RPC message to /mcp on the given server and returns the recorder.
+func postMCPTo(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	s := New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{})
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	return rec
+}
+
+// postMCP is postMCPTo against a default (empty-fake) server, for lifecycle tests that
+// don't care about engine behavior.
+func postMCP(t *testing.T, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return postMCPTo(t, New(context.Background(), &fakeEngine{}, fakeProjects{}, &fakeConns{}), body)
+}
+
+// toolText digs the text + isError out of a tools/call result.
+func toolText(t *testing.T, resp jsonrpcResponse) (string, bool) {
+	t.Helper()
+	res, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("result not an object: %v", resp.Result)
+	}
+	isErr, _ := res["isError"].(bool)
+	content, _ := res["content"].([]any)
+	if len(content) == 0 {
+		t.Fatalf("no content blocks: %v", res)
+	}
+	first, _ := content[0].(map[string]any)
+	text, _ := first["text"].(string)
+	return text, isErr
 }
 
 // decodeRPC unmarshals a JSON-RPC response body.
@@ -96,16 +122,59 @@ func TestMCPToolsListAdvertisesTools(t *testing.T) {
 	}
 }
 
-// A declared-but-unwired tool call returns an isError result (not a protocol error), so
-// the surface is coherent while handlers are filled in (sub-steps 3.2/3.3).
+// A declared-but-unwired tool (silt_update / silt_ack_ingested, wired in 3.3) returns an
+// isError result rather than a protocol error, keeping the surface coherent meanwhile.
 func TestMCPToolsCallStubIsError(t *testing.T) {
-	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_status","arguments":{"project":"p"}}}`))
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"silt_update","arguments":{"project":"p"}}}`))
 	if resp.Error != nil {
 		t.Fatalf("unexpected protocol error: %+v", resp.Error)
 	}
-	res, _ := resp.Result.(map[string]any)
-	if isErr, _ := res["isError"].(bool); !isErr {
-		t.Fatalf("result isError = %v, want true (stub not implemented); result=%v", res["isError"], res)
+	if _, isErr := toolText(t, resp); !isErr {
+		t.Fatalf("want isError result for unwired tool; resp=%+v", resp.Result)
+	}
+}
+
+// silt_status returns a JSON summary: pending count, ack mark, and newest source date.
+func TestMCPToolStatus(t *testing.T) {
+	when := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	eng := &fakeEngine{pendingStatus: api.PendingStatus{Pending: 3, Mark: 7, LatestOccurred: &when}}
+	s := New(context.Background(), eng, fakeProjects{}, &fakeConns{})
+	resp := decodeRPC(t, postMCPTo(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_status","arguments":{"project":"axiom"}}}`))
+	text, isErr := toolText(t, resp)
+	if isErr {
+		t.Fatalf("unexpected tool error: %s", text)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("status text isn't JSON (%q): %v", text, err)
+	}
+	if got["pending"] != float64(3) || got["mark"] != float64(7) || got["latestSourceDate"] != "2026-08-01" {
+		t.Fatalf("status = %v, want pending 3 / mark 7 / date 2026-08-01", got)
+	}
+}
+
+// silt_get_payload returns the payload text with the ack mark surfaced in a header.
+func TestMCPToolGetPayload(t *testing.T) {
+	eng := &fakeEngine{pendingText: "# silt payload\n- raw/x.txt", pendingMark: 12}
+	s := New(context.Background(), eng, fakeProjects{}, &fakeConns{})
+	resp := decodeRPC(t, postMCPTo(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_get_payload","arguments":{"project":"axiom"}}}`))
+	text, isErr := toolText(t, resp)
+	if isErr {
+		t.Fatalf("unexpected tool error: %s", text)
+	}
+	if !strings.Contains(text, "ingestion mark: 12") {
+		t.Fatalf("payload missing mark header; got:\n%s", text)
+	}
+	if !strings.Contains(text, "# silt payload") {
+		t.Fatalf("payload missing manifest body; got:\n%s", text)
+	}
+}
+
+// A tool call missing the required project arg is invalid params (-32602).
+func TestMCPToolStatusMissingProject(t *testing.T) {
+	resp := decodeRPC(t, postMCP(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"silt_status","arguments":{}}}`))
+	if resp.Error == nil || resp.Error.Code != rpcInvalidParams {
+		t.Fatalf("error = %+v, want code %d", resp.Error, rpcInvalidParams)
 	}
 }
 

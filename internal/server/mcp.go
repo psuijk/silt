@@ -13,6 +13,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 )
 
@@ -188,13 +189,13 @@ func (s *Server) mcpTools() []mcpTool {
 			name:        "silt_status",
 			description: "Report a silt project's pending (un-ingested) changes: how many raw/ files are new or changed since the last ingestion, the newest source date, and the ingestion mark. Cheap — call it on interaction to decide whether to ingest.",
 			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
-			handler:     nil, // wired in 3.2
+			handler:     s.toolStatus,
 		},
 		{
 			name:        "silt_get_payload",
 			description: "Get a silt project's payload: a manifest of pointers to the raw/ files new or changed since the last ingestion, plus an ingestion 'mark'. Open each listed file and merge it into wiki/, then call silt_ack_ingested with that mark.",
 			inputSchema: objectSchema(map[string]any{"project": project}, "project"),
-			handler:     nil, // wired in 3.2
+			handler:     s.toolGetPayload,
 		},
 		{
 			name:        "silt_ack_ingested",
@@ -253,6 +254,60 @@ func (s *Server) mcpToolsCall(params json.RawMessage) (any, *jsonrpcError) {
 		return res, nil
 	}
 	return nil, &jsonrpcError{Code: rpcInvalidParams, Message: "unknown tool: " + p.Name}
+}
+
+// --- tool handlers ----------------------------------------------------------
+
+// projectArg pulls the required `project` argument out of a tool call. A missing or
+// empty project is a protocol-level invalid-params error (-32602), not a tool result —
+// the client sent a malformed call.
+func projectArg(args json.RawMessage) (string, *jsonrpcError) {
+	var a struct {
+		Project string `json:"project"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil || a.Project == "" {
+		return "", &jsonrpcError{Code: rpcInvalidParams, Message: "missing required argument: project"}
+	}
+	return a.Project, nil
+}
+
+// toolStatus is silt_status: the cheap pending check. Returns a small JSON summary
+// (pending count, ack mark, newest source date) as text content.
+func (s *Server) toolStatus(args json.RawMessage) (mcpToolResult, *jsonrpcError) {
+	project, rpcErr := projectArg(args)
+	if rpcErr != nil {
+		return mcpToolResult{}, rpcErr
+	}
+	st, err := s.engine.PendingStatus(project)
+	if err != nil {
+		// A bad project / store failure is a tool-level error: the model sees it and can
+		// react (e.g. re-read silt.md), rather than the call failing at the protocol level.
+		return errorResult("silt_status: " + err.Error()), nil
+	}
+	out := map[string]any{"project": project, "pending": st.Pending, "mark": st.Mark}
+	if st.LatestOccurred != nil {
+		out["latestSourceDate"] = st.LatestOccurred.Format("2006-01-02")
+	}
+	b, _ := json.Marshal(out)
+	return textResult(string(b)), nil
+}
+
+// toolGetPayload is silt_get_payload: the delta manifest plus its ack mark. The mark is
+// surfaced in a header line so the model can pass it back to silt_ack_ingested after
+// merging — the payload text itself (0008) follows unchanged.
+func (s *Server) toolGetPayload(args json.RawMessage) (mcpToolResult, *jsonrpcError) {
+	project, rpcErr := projectArg(args)
+	if rpcErr != nil {
+		return mcpToolResult{}, rpcErr
+	}
+	text, mark, err := s.engine.PendingPayload(project)
+	if err != nil {
+		return errorResult("silt_get_payload: " + err.Error()), nil
+	}
+	header := fmt.Sprintf(
+		"ingestion mark: %d\n(after merging every file listed below into the wiki, call silt_ack_ingested with project=%q and mark=%d)\n\n",
+		mark, project, mark)
+	return textResult(header + text), nil
 }
 
 // writeRPCError writes a JSON-RPC error response. HTTP stays 200 — the transport

@@ -24,6 +24,19 @@ type fakeEngine struct {
 	release    chan struct{}               // Run returns once this is closed (optional)
 	onRun      func(sink api.ProgressSink) // optional progress emission
 	payloadErr error                       // if set, Payload returns it
+
+	pendingStatus api.PendingStatus // returned by PendingStatus
+	pendingText   string            // returned by PendingPayload (text)
+	pendingMark   api.Seq           // returned by PendingPayload (mark)
+	pendingErr    error             // if set, PendingStatus/PendingPayload return it
+}
+
+func (e *fakeEngine) PendingStatus(string) (api.PendingStatus, error) {
+	return e.pendingStatus, e.pendingErr
+}
+
+func (e *fakeEngine) PendingPayload(string) (string, api.Seq, error) {
+	return e.pendingText, e.pendingMark, e.pendingErr
 }
 
 // Payload echoes the project id (or the configured error) so the handler test can

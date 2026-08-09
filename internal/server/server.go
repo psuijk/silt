@@ -24,6 +24,8 @@ import (
 type engine interface {
 	Run(ctx context.Context, project string, sources []string, dryRun bool, sink api.ProgressSink) (api.RunReport, error)
 	Payload(project string) (string, error)
+	PendingStatus(project string) (api.PendingStatus, error) // MCP silt_status
+	PendingPayload(project string) (string, api.Seq, error)  // MCP silt_get_payload (text + ack mark)
 }
 
 // projectStore is the slice of the Store the server needs: list the registry
