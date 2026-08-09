@@ -174,6 +174,31 @@ pub async fn delete_source(project: String, key: String) -> Result<(), String> {
     delete(format!("{SILT_API}/projects/{project}/sources/{key}")).await
 }
 
+#[derive(serde::Deserialize)]
+struct WireResult {
+    outcome: String,
+}
+
+// wire_mcp asks silt to add its server to the vault's .mcp.json (the explicit "Wire MCP"
+// action). Ok(outcome) is "created" or "merged"; Err carries the server's message — most
+// notably when an existing .mcp.json can't be parsed and silt refuses to touch it, so the
+// UI can point the user at Copy MCP config instead.
+pub async fn wire_mcp(project: String) -> Result<String, String> {
+    let resp = reqwest::Client::new()
+        .post(format!("{SILT_API}/projects/{project}/mcp-config"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        let r = resp.json::<WireResult>().await.map_err(|e| e.to_string())?;
+        Ok(r.outcome)
+    } else {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("{code}: {}", body.trim()))
+    }
+}
+
 // trigger_update kicks off a run (fire-and-forget; the SSE stream reports progress).
 pub async fn trigger_update(id: String) {
     let _ = reqwest::Client::new()

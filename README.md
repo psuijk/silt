@@ -48,6 +48,9 @@ copy-paste. Two one-time steps (the app's home screen has a **Copy** button for 
 }
 ```
 
+Or click **Wire MCP** on the project in the app and silt merges that entry into the
+vault's `.mcp.json` for you (leaving any other servers intact).
+
 **2. Teach it the workflow** — paste this into the agent's prompt:
 
 ```text

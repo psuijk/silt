@@ -381,6 +381,7 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
     let mut refresh = use_context::<Refresh>();
     let mut show_form = use_signal(|| false);
     let mut show_payload = use_signal(|| false);
+    let mut wire_status = use_signal(String::new); // "Wire MCP" result line (empty = hidden)
     let mut pending_delete = use_signal(|| Option::<String>::None); // source key awaiting delete-confirm
 
     let did = id.clone();
@@ -433,8 +434,31 @@ pub fn ProjectView(id: String, on_back: EventHandler<()>) -> Element {
             div { class: "detail-actions",
                 button { class: "btn-ghost", onclick: move |_| show_form.set(!show_form()), "+ New source" }
                 button { class: "btn-ghost", onclick: move |_| show_payload.set(true), "Payload" }
+                button {
+                    class: "btn-ghost",
+                    title: "Add silt to this vault's .mcp.json so your agent can reach it",
+                    onclick: {
+                        let id = id.clone();
+                        move |_| {
+                            let id = id.clone();
+                            wire_status.set("Wiring…".to_string());
+                            spawn(async move {
+                                match api::wire_mcp(id).await {
+                                    Ok(_) => wire_status.set("✓ silt is wired into this vault's .mcp.json".to_string()),
+                                    Err(_) => wire_status.set(
+                                        "⚠ Couldn't edit .mcp.json automatically — use Copy MCP config and paste it into the vault's .mcp.json".to_string(),
+                                    ),
+                                }
+                            });
+                        }
+                    },
+                    "Wire MCP"
+                }
                 UpdateButton { id: id.clone() }
             }
+        }
+        if !wire_status().is_empty() {
+            div { class: "wire-status", "{wire_status}" }
         }
 
         if show_form() {

@@ -93,6 +93,7 @@ html, body {
 .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 2px 0 24px; }
 .detail-titleline { display: flex; align-items: baseline; gap: 12px; }
 .detail-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.wire-status { color: var(--muted); font-size: 12.5px; margin: -14px 0 18px; }
 .view-title { font-size: 21px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
 .section-label {
   text-transform: uppercase; letter-spacing: 0.08em; font-size: 11px;
