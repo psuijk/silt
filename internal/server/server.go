@@ -93,6 +93,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /update/{project}", s.handleUpdate)                         // one project
 	s.mux.HandleFunc("POST /update", s.handleUpdateAll)                                // all projects (omit id)
 	s.mux.HandleFunc("GET /payload/{project}", s.handlePayload)                        // on-demand manifest
+	s.mux.HandleFunc("POST /projects/{project}/mcp-config", s.handleWireMCP)           // merge silt into the vault's .mcp.json
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 	s.mux.HandleFunc("/mcp", s.handleMCP) // agent-facing MCP over streamable HTTP (0021); all methods, GET→405 inside
 }
@@ -106,6 +107,18 @@ func (s *Server) Handler() http.Handler { return s.mux }
 // use the server's lifetime context — NOT a request context — so a run outlives
 // the HTTP request that triggered it and is cancelled only on shutdown.
 func (s *Server) trigger(project string) string {
+	// Self-heal the vault's silt.md: projects created before the marker existed (or with
+	// a deleted one) get wired on their next update, no manual step. Create-if-missing so
+	// we never clobber a marker a user has edited; best-effort — a failure never blocks
+	// the run.
+	if p, err := s.store.Project(project); err == nil {
+		if _, statErr := os.Stat(filepath.Join(p.VaultPath, "silt.md")); os.IsNotExist(statErr) {
+			if err := writeSiltMarker(p.VaultPath, project); err != nil {
+				slog.Warn("run: create silt.md", "project", project, "err", err)
+			}
+		}
+	}
+
 	runID := newRunID()
 	sink := s.hub.sinkFor(project, runID)
 	s.wg.Go(func() {
@@ -353,6 +366,67 @@ pass the project id above as their ` + "`project`" + ` argument. On interaction 
 func writeSiltMarker(vaultPath, id string) error {
 	content := fmt.Sprintf(siltMarkerTemplate, id)
 	return os.WriteFile(filepath.Join(vaultPath, "silt.md"), []byte(content), 0o644)
+}
+
+// mcpEndpointURL is where silt serves MCP (the :8080 mount + the app's copyable snippet).
+// Local/desktop only — a cloud deployment's clients paste their own URL.
+const mcpEndpointURL = "http://localhost:8080/mcp"
+
+// handleWireMCP adds silt to a vault's .mcp.json on explicit request (POST
+// /projects/{project}/mcp-config) — the deliberate "wire this vault to my agent" action.
+// It is a per-vault write (unlike the global copy-snippet), so it lives on a project.
+func (s *Server) handleWireMCP(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.Project(r.PathValue("project"))
+	if err != nil {
+		http.Error(w, "wire mcp: "+err.Error(), http.StatusNotFound)
+		return
+	}
+	outcome, err := mergeMCPConfig(p.VaultPath)
+	if err != nil {
+		// The main failure is an existing but unparseable .mcp.json — a 409 so the UI can
+		// tell the user to paste the snippet by hand instead of us mangling their file.
+		http.Error(w, "wire mcp: "+err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, map[string]string{"outcome": outcome, "path": filepath.Join(p.VaultPath, ".mcp.json")})
+}
+
+// mergeMCPConfig adds (or updates) silt's entry in the vault's .mcp.json WITHOUT touching
+// any other MCP server the user has configured — the careful, non-destructive merge. It
+// returns "created" (no file yet) or "merged" (added/updated the silt key in place). If
+// an existing .mcp.json can't be parsed as JSON, it refuses to write and returns an error
+// rather than risk clobbering the user's config — they can paste the snippet by hand.
+func mergeMCPConfig(vaultPath string) (string, error) {
+	path := filepath.Join(vaultPath, ".mcp.json")
+
+	root := map[string]any{}
+	outcome := "created"
+	switch b, err := os.ReadFile(path); {
+	case err == nil:
+		if e := json.Unmarshal(b, &root); e != nil {
+			return "", fmt.Errorf(".mcp.json exists but isn't valid JSON — add the silt server by hand")
+		}
+		outcome = "merged"
+	case !os.IsNotExist(err):
+		return "", err // a real read error (permissions, etc.), not just "absent"
+	}
+
+	// Touch only mcpServers.silt; preserve every other server and top-level key.
+	servers, _ := root["mcpServers"].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	servers["silt"] = map[string]any{"type": "http", "url": mcpEndpointURL}
+	root["mcpServers"] = servers
+
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+		return "", err
+	}
+	return outcome, nil
 }
 
 // handleGetProject returns one project's id + its flattened source list (GET

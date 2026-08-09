@@ -88,6 +88,7 @@ type fakeProjects struct {
 	lastRunOK     bool
 	lastRunReport api.RunReport // returned by LastRunReport
 	lastReportOK  bool
+	vaultOverride string // if set, Project returns this as VaultPath (real dir for silt.md tests)
 }
 
 func (f fakeProjects) ListProjects() ([]api.Project, error) {
@@ -105,7 +106,11 @@ func (f fakeProjects) LoadConfig(project string) (api.ProjectConfig, error) {
 func (f fakeProjects) Project(id string) (api.Project, error) {
 	for _, x := range f.ids {
 		if x == id {
-			return api.Project{ID: id, VaultPath: "/vault/" + id}, nil
+			vp := "/vault/" + id
+			if f.vaultOverride != "" {
+				vp = f.vaultOverride
+			}
+			return api.Project{ID: id, VaultPath: vp}, nil
 		}
 	}
 	return api.Project{}, fmt.Errorf("not registered: %s", id)
@@ -152,6 +157,128 @@ func (f *fakeConns) Disconnect(provider string) error {
 }
 
 // --- orchestration ---------------------------------------------------------
+
+// A run self-heals a missing silt.md, so a vault created before the marker existed gets
+// wired on its next update without a manual step.
+func TestTriggerSelfHealsSiltMarker(t *testing.T) {
+	vault := t.TempDir() // real dir, no silt.md yet
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"p"}, vaultOverride: vault}, &fakeConns{})
+
+	s.trigger("p")
+	s.Wait()
+
+	marker, err := os.ReadFile(filepath.Join(vault, "silt.md"))
+	if err != nil {
+		t.Fatalf("silt.md not self-healed: %v", err)
+	}
+	if !strings.Contains(string(marker), "p") {
+		t.Fatalf("silt.md missing project id; got:\n%s", marker)
+	}
+}
+
+// Self-heal is create-if-missing: an existing silt.md (which a user may have edited) is
+// left untouched, not overwritten on every run.
+func TestTriggerKeepsExistingSiltMarker(t *testing.T) {
+	vault := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vault, "silt.md"), []byte("USER EDITED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"p"}, vaultOverride: vault}, &fakeConns{})
+
+	s.trigger("p")
+	s.Wait()
+
+	b, _ := os.ReadFile(filepath.Join(vault, "silt.md"))
+	if string(b) != "USER EDITED" {
+		t.Fatalf("self-heal clobbered an existing marker: %q", b)
+	}
+}
+
+// mcpServersIn reads the mcpServers map out of a vault's .mcp.json.
+func mcpServersIn(t *testing.T, vault string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(vault, ".mcp.json"))
+	if err != nil {
+		t.Fatalf("read .mcp.json: %v", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(b, &root); err != nil {
+		t.Fatalf(".mcp.json isn't valid JSON: %v", err)
+	}
+	servers, _ := root["mcpServers"].(map[string]any)
+	return servers
+}
+
+// A vault with no .mcp.json gets one created, carrying the silt server.
+func TestMergeMCPConfigCreates(t *testing.T) {
+	vault := t.TempDir()
+	outcome, err := mergeMCPConfig(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != "created" {
+		t.Fatalf("outcome = %q, want created", outcome)
+	}
+	if _, ok := mcpServersIn(t, vault)["silt"]; !ok {
+		t.Fatalf("silt server not added")
+	}
+}
+
+// The merge is non-destructive: other servers in an existing .mcp.json survive.
+func TestMergeMCPConfigPreservesOtherServers(t *testing.T) {
+	vault := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vault, ".mcp.json"),
+		[]byte(`{"mcpServers":{"github":{"command":"gh-mcp"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := mergeMCPConfig(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != "merged" {
+		t.Fatalf("outcome = %q, want merged", outcome)
+	}
+	servers := mcpServersIn(t, vault)
+	if _, ok := servers["github"]; !ok {
+		t.Fatalf("github server was clobbered: %v", servers)
+	}
+	silt, _ := servers["silt"].(map[string]any)
+	if silt["url"] != mcpEndpointURL {
+		t.Fatalf("silt url = %v, want %q", silt["url"], mcpEndpointURL)
+	}
+}
+
+// An existing but unparseable .mcp.json is refused, not mangled.
+func TestMergeMCPConfigRefusesUnparseable(t *testing.T) {
+	vault := t.TempDir()
+	bad := []byte("{ not json")
+	if err := os.WriteFile(filepath.Join(vault, ".mcp.json"), bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mergeMCPConfig(vault); err == nil {
+		t.Fatal("want an error for unparseable .mcp.json")
+	}
+	if b, _ := os.ReadFile(filepath.Join(vault, ".mcp.json")); string(b) != string(bad) {
+		t.Fatalf("unparseable .mcp.json was modified: %q", b)
+	}
+}
+
+// POST /projects/{project}/mcp-config wires the vault and reports the outcome.
+func TestHandleWireMCP(t *testing.T) {
+	vault := t.TempDir()
+	s := New(context.Background(), &fakeEngine{}, fakeProjects{ids: []string{"p"}, vaultOverride: vault}, &fakeConns{})
+
+	req := httptest.NewRequest(http.MethodPost, "/projects/p/mcp-config", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if _, ok := mcpServersIn(t, vault)["silt"]; !ok {
+		t.Fatalf("silt server not written to vault .mcp.json")
+	}
+}
 
 // trigger mints a runID and runs the engine with a sink stamped for (project,
 // runID); a hub subscriber must see progress carrying exactly that identity.
